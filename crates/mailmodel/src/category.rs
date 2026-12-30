@@ -136,44 +136,10 @@ pub(crate) fn slots_from_words(
     sender_local: &str,
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<u16> {
-    let keep = |w: &str| says_something(w) && !ignore.is_some_and(|skip| skip(w));
-
-    let mut slots = Vec::with_capacity(raw_subj.len() * 3 + raw_body.len().min(192) * 2 + 8);
-
-    let local_role = base_local_role(sender_local);
-    if (2..=20).contains(&local_role.len())
-        && local_role.bytes().all(|b| b.is_ascii_alphabetic())
-        && !ignore.is_some_and(|skip| skip(local_role))
-    {
-        slots.push(cat_unigram_slot(b"loc:", local_role));
-    }
-
-    let mut prev_s: Option<&str> = None;
-    for w in raw_subj.iter().map(AsRef::as_ref).filter(|w| keep(w)) {
-        slots.push(cat_unigram_slot(b"s:", w));
-        if let Some(p) = prev_s {
-            slots.push(cat_bigram_slot(b"sp:", p, w));
-        }
-        prev_s = Some(w);
-    }
-
-    let mut prev_b: Option<&str> = None;
-    for (idx, w) in raw_body
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|w| keep(w))
-        .take(256)
-        .enumerate()
-    {
-        slots.push(cat_unigram_slot(b"b:", w));
-        if idx < 192
-            && let Some(p) = prev_b
-        {
-            slots.push(cat_bigram_slot(b"bp:", p, w));
-        }
-        prev_b = Some(w);
-    }
-
+    let mut slots = Vec::with_capacity(raw_subj.len() * 2 + raw_body.len().min(192) * 2 + 8);
+    visit_slots_from_words(raw_subj, raw_body, sender_local, ignore, |_, _, _, s| {
+        slots.push(s);
+    });
     slots.sort_unstable();
     slots.dedup();
     slots
@@ -186,10 +152,20 @@ pub fn visit_category_features(
     visible_body: &str,
     sender_local: &str,
     ignore: Option<&dyn Fn(&str) -> bool>,
-    mut emit: impl FnMut(&[u8], &str, Option<&str>, u16),
+    emit: impl FnMut(&[u8], &str, Option<&str>, u16),
 ) {
     let body_prefix = truncate_utf8(visible_body, CATEGORY_BODY_BYTES);
     let (raw_subj, raw_body) = tokenize_for_prior(subject, body_prefix);
+    visit_slots_from_words(&raw_subj, &raw_body, sender_local, ignore, emit);
+}
+
+fn visit_slots_from_words(
+    raw_subj: &[impl AsRef<str>],
+    raw_body: &[impl AsRef<str>],
+    sender_local: &str,
+    ignore: Option<&dyn Fn(&str) -> bool>,
+    mut emit: impl FnMut(&[u8], &str, Option<&str>, u16),
+) {
     let keep = |w: &str| says_something(w) && !ignore.is_some_and(|skip| skip(w));
 
     let local_role = base_local_role(sender_local);
@@ -206,7 +182,7 @@ pub fn visit_category_features(
     }
 
     let mut prev_s: Option<&str> = None;
-    for w in raw_subj.iter().map(String::as_str).filter(|w| keep(w)) {
+    for w in raw_subj.iter().map(AsRef::as_ref).filter(|w| keep(w)) {
         emit(b"s:", w, None, cat_unigram_slot(b"s:", w));
         if let Some(p) = prev_s {
             emit(b"sp:", p, Some(w), cat_bigram_slot(b"sp:", p, w));
@@ -217,7 +193,7 @@ pub fn visit_category_features(
     let mut prev_b: Option<&str> = None;
     for (idx, w) in raw_body
         .iter()
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .filter(|w| keep(w))
         .take(256)
         .enumerate()
@@ -391,8 +367,7 @@ pub fn protocol_and_grammar_logits(
     let service = sec_otp || update_alert || is_sec_or_bill_local || is_devops_domain;
     let promo_deal =
         promo_subject || (promo_body && !order_ship_subj && !sec_otp_subj && !update_subj);
-    let clearly_service_notice =
-        service || is_sec_or_bill_local || is_devops_domain || automated_noreply_footer;
+    let clearly_service_notice = service || automated_noreply_footer;
     let digest = newsletter_subj
         || (newsletter_ed
             && (is_promo_local

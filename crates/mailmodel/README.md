@@ -8,7 +8,7 @@ Requires **Rust 1.88** or later. Zero network calls, zero async/filesystem runti
 
 ```toml
 [dependencies]
-mail_model = "0.2"
+mail_model = "1.0"
 ```
 
 ### Cargo Features
@@ -21,7 +21,7 @@ To use only structured message inputs without `mail-parser`:
 
 ```toml
 [dependencies]
-mail_model = { version = "0.2", default-features = false }
+mail_model = { version = "1.0", default-features = false }
 ```
 
 ---

@@ -35,7 +35,7 @@ Each embedded binary table begins with a 4-byte magic tag identifying its lineag
 2. **Direct Discrete Coordinate Descent on Quantized Codes (Collision & Rounding Cancellation)**
    Training float32 weights and rounding afterward accumulates quantization error when 50–200 hashed slots sum inside one email, and cannot recover when a spam token hashes into the same slot as a wanted-mail token.
    - After exact 64-bit multi-campaign eligibility gating (requiring features to span multiple distinct sender domains and normalized subjects before entering the hash space) and continuous AdaGrad anchor fitting, `mailmodel` runs Gauss-Seidel **Discrete Coordinate Descent** over a CSR inverted index **directly on the discrete 4-bit and 2-bit table codes**.
-   - `DMG6` optimizes an **asymmetric false-positive objective** (`4.2×` tail penalty on wanted mail above logit `-1.8`) anchored to continuous log-odds. Crucially, the `32,768` orthogonal `h2` 2-bit slots start strictly at `0` under an L2 zero-prior and flip *only* when a discrete correction (`[-0.345, +0.15, +0.345]`) provably cancels a Tier-1 hash collision or 4-bit rounding residual.
+   - `DMG6` optimizes an **asymmetric false-positive objective** (`4.2×` tail penalty on wanted mail above logit `+1.8`) anchored to continuous log-odds. Crucially, the `32,768` orthogonal `h2` 2-bit slots start strictly at `0` under an L2 zero-prior and flip *only* when a discrete correction (`[-0.345, +0.15, +0.345]`) provably cancels a Tier-1 hash collision or 4-bit rounding residual.
    - `MMC3` filters exact 64-bit multi-sender features (`>= 4` docs across `>= 2` domains and `>= 2` subjects, cutting 16K-slot hash occupancy noise down to `75.3%`), fits a data-adapted 16-level `asinh` unit codebook with per-class dynamic scales, and refines all `16,384 × 6` class nibbles via **6-Class Softmax Discrete Coordinate Descent**, followed by 3-fold source-grouped temperature calibration.
 
 3. **Dual-Head Confuser Specialization & Log-Odds Residual Phrase Geometry**
@@ -134,7 +134,7 @@ learner.feedback("msg-1", "spam", {"from": "promo@seo-rank.biz", "text": "Buy gu
 
 ```toml
 [dependencies]
-mail_model = "0.2"
+mail_model = "1.0"
 ```
 
 ```rust

@@ -14,8 +14,7 @@ use mail_model::{
     AssumedAuth, MailCategory, TrustContext,
     category::{
         CAT_CODEBOOK_LEN, CAT_COUNT, CAT_SLOTS, CAT_TABLE_BYTES, CAT_TABLE_HEADER, CAT_TABLE_MAGIC,
-        cat_length_factor, category_word_slots, protocol_and_grammar_logits,
-        visit_category_features,
+        cat_length_factor, protocol_and_grammar_logits, visit_category_features,
     },
     classify_category_eml_with_context, each_message, extract_takeout_category_label, parse_eml,
     policy::{extract_message_ignoring, visible_body},
@@ -145,9 +144,6 @@ pub fn run_train_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let calibration = calibrate(&samples, class_active, sources.len());
     let (mut bytes, nz, eligible_count) = fit(&samples, class_active, (0..samples.len()).collect());
-    for sample in &mut samples {
-        sample.exact_features = Vec::new();
-    }
     if nz == 0 {
         return Err("no usable category weights, output unchanged".into());
     }
@@ -369,7 +365,7 @@ fn fit(
     // Zero-mean across active classes at each slot so weights represent pure inter-class contrast,
     // while leaving any untrained class strictly at 0.0 (preserving its Layer-1 protocol/grammar prior).
     let mut raw = vec![[0.0f32; CAT_COUNT]; CAT_SLOTS];
-    let mut class_abs: [Vec<f32>; CAT_COUNT] = std::array::from_fn(|_| Vec::new());
+    let mut max_abs = [0.0f32; CAT_COUNT];
     for si in 0..CAT_SLOTS {
         if !eligible[si] {
             continue;
@@ -386,18 +382,18 @@ fn fit(
             let v = (weights[si][c].value - mean) * RESIDUAL_SHRINK;
             if v.abs() >= MIN_ABS_WEIGHT {
                 raw[si][c] = v;
-                class_abs[c].push(v.abs());
+                if v.abs() > max_abs[c] {
+                    max_abs[c] = v.abs();
+                }
             }
         }
     }
 
-    // Use the 99.6th percentile of `|v|` per class as dynamic scale so a single outlier token
-    // never starves the 16-level codebook resolution of all other features in that class.
+    // Clamp per-class dynamic scale into `[0.25, 1.45]` (leaving classes with no active weights at `1.0`).
     let mut class_scale = [1.0f32; CAT_COUNT];
     for c in 0..CAT_COUNT {
-        if class_active[c] && !class_abs[c].is_empty() {
-            let max_v = class_abs[c].iter().copied().fold(0.25f32, f32::max);
-            class_scale[c] = max_v.clamp(0.20, 1.45);
+        if class_active[c] && max_abs[c] > 0.0 {
+            class_scale[c] = max_abs[c].clamp(0.25, 1.45);
         }
     }
 
@@ -846,16 +842,15 @@ fn build_cat_sample(
             }
         }
     };
-    let mut slots = category_word_slots(&mail.subject, &vis, &facts.sender.local, ignore_fn);
-    slots.shrink_to_fit();
-
-    let mut exact_features: Vec<(u64, u16)> = Vec::with_capacity(slots.len() + 8);
+    let mut slots: Vec<u16> = Vec::new();
+    let mut exact_features: Vec<(u64, u16)> = Vec::new();
     visit_category_features(
         &mail.subject,
         &vis,
         &facts.sender.local,
         ignore_fn,
         |prefix, first, second, slot16| {
+            slots.push(slot16);
             let h64 = if let Some(sec) = second {
                 cat_fnv64(&[prefix, first.as_bytes(), b"\x1f", sec.as_bytes()])
             } else {
@@ -864,6 +859,9 @@ fn build_cat_sample(
             exact_features.push((h64, slot16));
         },
     );
+    slots.sort_unstable();
+    slots.dedup();
+    slots.shrink_to_fit();
     exact_features.sort_unstable_by_key(|&(h64, _)| h64);
     exact_features.dedup_by_key(|(h64, _)| *h64);
     exact_features.shrink_to_fit();

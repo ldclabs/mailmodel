@@ -219,9 +219,9 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
         sample.subject_norm = String::new();
     }
 
-    // Step 1 (Stage A): Jointly fit & discretely refine Tier-1 4-bit core unigrams (`139,264`
-    // slots) and Tier-2A 2-bit morphological affixes / URL-path tokens (`49,152` slots) in one
-    // unified lexical stage so word slots and affix slots never collide or over-boost.
+    // Step 1 (Stage A): Fit & discretely refine Tier-1 4-bit core unigrams (`163,840` slots) and
+    // zero-anchored Tier-2A 2-bit orthogonal second-hash (`h2`) collision-cancellation slots
+    // (`32,768` slots) in one lexical stage.
     let stage_a_gen = train_stage_a_lexical(
         &samples, &allow_pos, &allow_neg, &neg_floor, &cfg, false, &sources,
     );
@@ -1083,10 +1083,11 @@ fn train_stage_a_lexical(
 }
 
 /// Stage B (Unified Heterogeneous Interactions) + Stage C (Post-CD Calibration):
-/// With Stage-A quantized lexical tables (`Tier-1 words + Tier-2A affixes/URL-paths`) frozen,
-/// jointly fit Tier-1 4-bit adjacent bigrams + Top-8 cross-paragraph witness pairs AND Tier-2B
-/// 2-bit 1-skip syntactic bigrams alongside `lead`, `burst`, and 32 `dense` structural weights,
-/// refine both interaction tiers via Discrete Coordinate Descent, and calibrate scalar/dense weights.
+/// With Stage-A quantized lexical tables (`Tier-1 unigrams + Tier-2A h2 collision cancelers`)
+/// frozen, jointly fit Tier-1 4-bit adjacent bigrams + Top-8 cross-paragraph witness pairs AND
+/// Tier-2B 2-bit 1-skip syntactic bigrams alongside `lead`, `burst`, and 32 `dense` structural
+/// weights, refine both interaction tiers via Discrete Coordinate Descent, and calibrate
+/// scalar/dense weights.
 fn finish_head_interactions(
     samples: &[Sample],
     witness_pairs: &[Vec<u32>],
@@ -1546,8 +1547,8 @@ fn asymmetric_sample_loss(logit: f32, is_spam: bool, base_w: f32, tail_boost: f3
     f64::from(base_w) * f64::from(bce)
 }
 
-/// Exhaustive 4-Code Discrete Coordinate Descent over a 2-bit Tier-2 partition (`scale == 1.0` for
-/// Stage-A morphological/URL unigrams, `scale == inter_scale` for Stage-B 1-skip bigrams).
+/// Exhaustive 4-Code Discrete Coordinate Descent over a 2-bit Tier-2 partition (`scale ==
+/// TIER2_H2_SCALE` for Stage-A orthogonal `h2` unigrams, `scale == 1.0` for Stage-B 1-skip bigrams).
 #[allow(clippy::too_many_arguments)]
 fn exhaustive_2bit_coordinate_descent(
     slot_range: std::ops::Range<usize>,
