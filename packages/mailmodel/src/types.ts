@@ -1,5 +1,18 @@
 export type RiskLevel = "none" | "low" | "medium" | "high";
 
+export type MailCategory =
+  | "primary"
+  | "purchases"
+  | "social"
+  | "updates"
+  | "forums"
+  | "promotions";
+
+export interface CategoryAssessment {
+  category: MailCategory;
+  confidence_bps: number;
+}
+
 export type MessageSource =
   | "smtp_inbound"
   | "internal_authenticated"
@@ -69,6 +82,7 @@ export interface GuardVerdict {
   reset_epoch?: number;
   phishing: PhishingAssessment;
   spam: SpamAssessment;
+  category: CategoryAssessment;
   user_verdict?: FeedbackLabel;
 }
 
@@ -118,6 +132,14 @@ export interface MessageInput {
   attachments?: AttachmentInput[];
   hasListHeaders?: boolean;
   has_list_headers?: boolean;
+  hasListId?: boolean;
+  has_list_id?: boolean;
+  hasListPost?: boolean;
+  has_list_post?: boolean;
+  hasListUnsubscribe?: boolean;
+  has_list_unsubscribe?: boolean;
+  isAutoSubmitted?: boolean;
+  is_auto_submitted?: boolean;
   hasThreadHeaders?: boolean;
   has_thread_headers?: boolean;
   isAiOrigin?: boolean;

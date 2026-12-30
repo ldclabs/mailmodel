@@ -1,6 +1,6 @@
 # mail_model Rust SDK
 
-Pure-Rust statistical and heuristic email security, anti-phishing, BEC lookalike, single-pass HTML sanitization, and CRDT online spam classification engine.
+Pure-Rust statistical and heuristic email security, anti-phishing, BEC lookalike, single-pass HTML sanitization, CRDT online spam classification, and **6-way Gmail-style inbox categorization** engine.
 
 Requires **Rust 1.88** or later. Zero network calls, zero async/filesystem runtime coupling, zero C/C++ bindings, and full `wasm32-unknown-unknown` compatibility.
 
@@ -8,7 +8,7 @@ Requires **Rust 1.88** or later. Zero network calls, zero async/filesystem runti
 
 ```toml
 [dependencies]
-mail_model = "0.1"
+mail_model = "0.2"
 ```
 
 ### Cargo Features
@@ -21,7 +21,7 @@ To use only structured message inputs without `mail-parser`:
 
 ```toml
 [dependencies]
-mail_model = { version = "0.1", default-features = false }
+mail_model = { version = "0.2", default-features = false }
 ```
 
 ---
@@ -84,6 +84,8 @@ let verdict = score(&receipt);
 assert_eq!(verdict.phishing.level, RiskLevel::None);
 assert!(!verdict.spam.flagged);
 assert!(verdict.spam.protected_known_or_transactional);
+// Six-way Gmail-style category: Primary, Purchases, Social, Updates, Forums, Promotions
+println!("Inbox category: {} ({} bps)", verdict.category.category, verdict.category.confidence_bps);
 ```
 
 ### 2. Score Raw RFC 5322 `.eml` Bytes (`score_eml`, feature `eml`)
@@ -218,11 +220,12 @@ assert!(!safe_for_agent.spam_flagged);
 
 ## Modules
 
-- `types`: `GuardMessage`, `TransportAuth`, `MessageSource`, `AttachmentMeta`, `CorrespondentOracle`, `GuardVerdict`, `PhishingAssessment`, `SpamAssessment`, `GuardReason`, `GuardReasonCode`, `RiskLevel`, `FeedbackLabel`, `RedactedAgentGuard`.
-- `sdk`: `MessageInput`, `OwnedAttachment`, `TrustContext`, `score`, `score_with_state`, `sanitize_html`.
-- `eml` *(feature `eml`)*: `parse_eml`, `score_eml`, `score_eml_with_context`, `extract_transport_auth`, `receiving_hop_reputation`, `each_message`, `SampleVerdict`, `changes`.
-- `policy`: Two-track evaluation pipeline (`evaluate`, `extract_message`, `is_domain_self_consistent_transactional`).
-- `prior`: `DMG3` two-head `264,408`-byte LUT model (`98,304` unigrams + `32,768` residual bigrams + `2 × 24` dense weights + 24-word sliding-window burst pooling).
+- `types`: `GuardMessage`, `TransportAuth`, `MessageSource`, `AttachmentMeta`, `CorrespondentOracle`, `GuardVerdict`, `PhishingAssessment`, `SpamAssessment`, `CategoryAssessment`, `MailCategory`, `GuardReason`, `GuardReasonCode`, `RiskLevel`, `FeedbackLabel`, `RedactedAgentGuard`.
+- `sdk`: `MessageInput`, `OwnedAttachment`, `TrustContext`, `score`, `score_with_state`, `classify_category`, `sanitize_html`.
+- `eml` *(feature `eml`)*: `parse_eml`, `score_eml`, `score_eml_with_context`, `extract_transport_auth`, `extract_takeout_category_label`, `receiving_hop_reputation`, `each_message`, `SampleVerdict`, `changes`.
+- `policy`: Three-track evaluation pipeline (`evaluate`, `extract_message`, `is_domain_self_consistent_transactional`).
+- `prior`: `DMG4` two-head `262,560`-byte 4-bit packed LUT model (`180,224` unigrams + `49,152` adjacent bigrams + `32,768` Top-8 witness pairs + `2 × 32` dense weights + 28-word lead excess + 24-word burst excess).
+- `category`: `MMC1` 6-way Gmail-style inbox categorization (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`) combining RFC 2369/2919/3834 protocol invariants, multilingual grammars, and a `49,272`-byte 6-class 4-bit residual table.
 - `rules`, `links`, `skeleton`, `text`, `identity`: Deterministic phishing & BEC detectors, Proofpoint/SafeLinks/SES URL unwrapping, UTS #39 confusable domain skeleton (`DomainLook`), and multilingual evasion normalizer.
 - `html`: Single-pass HTML5 allowlist sanitizer (`read_html`, `MailHtml`, `HtmlFacts`).
 - `online`: Salted CRDT per-mailbox spam learner and dedicated privacy-alias profile (`MailGuardStateV1`).

@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 pub const VERDICT_VERSION: u8 = 1;
 
 /// Monotonic revision of the deterministic rule & statistical policy engine.
-pub const ENGINE_REV: u16 = 4;
+pub const ENGINE_REV: u16 = 5;
 
 /// Origin transport class of a message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +120,14 @@ pub struct GuardMessage<'a> {
     pub attachments: &'a [AttachmentMeta<'a>],
     /// True when MIME headers include `List-Unsubscribe` or `List-Id`.
     pub has_list_headers: bool,
+    /// True when MIME headers include `List-Id`, `Mailing-List`, or `X-Mailing-List`.
+    pub has_list_id: bool,
+    /// True when MIME headers include `List-Post` (other than `NO`) or `Precedence: list`.
+    pub has_list_post: bool,
+    /// True when MIME headers include `List-Unsubscribe`.
+    pub has_list_unsubscribe: bool,
+    /// True when MIME headers mark the message as `Auto-Submitted` (other than `no`) or `Precedence: bulk`.
+    pub is_auto_submitted: bool,
     /// True when MIME headers include `In-Reply-To` or `References` thread context.
     pub has_thread_headers: bool,
     /// True when structured headers mark the sender as an automated or delegated AI agent.
@@ -141,6 +149,10 @@ impl<'a> Default for GuardMessage<'a> {
             body_present: true,
             attachments: &[],
             has_list_headers: false,
+            has_list_id: false,
+            has_list_post: false,
+            has_list_unsubscribe: false,
+            is_auto_submitted: false,
             has_thread_headers: false,
             is_ai_origin: false,
             auth: TransportAuth::default(),
@@ -366,7 +378,101 @@ impl Zeroize for SpamAssessment {
     }
 }
 
-/// Combined two-track verdict (Track 1 phishing/BEC safety + Track 2 unwanted/spam classification).
+/// Six-way inbox tab / category modeled on Gmail's inbox categories.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MailCategory {
+    /// 1:1 personal and business correspondence (`主要` / `Primary`).
+    #[default]
+    Primary,
+    /// E-commerce orders, shipping/parcel tracking, and purchase receipts (`购物` / `Purchases`).
+    Purchases,
+    /// Social networks, creator communities, follower/friend/mention notifications (`社交` / `Social`).
+    Social,
+    /// Automated account, security, OTP, billing, cloud/CI/DevOps, and travel updates (`动态` / `Updates`).
+    Updates,
+    /// Discussion mailing lists, community groups, and forum threads (`论坛` / `Forums`).
+    Forums,
+    /// Marketing campaigns, newsletters, coupons, deals, and product announcements (`推广` / `Promotions`).
+    Promotions,
+}
+
+impl MailCategory {
+    /// Ordered list of all 6 inbox categories matching `MMC1` class indices `0..6`.
+    pub const ALL: [Self; 6] = [
+        Self::Primary,
+        Self::Purchases,
+        Self::Social,
+        Self::Updates,
+        Self::Forums,
+        Self::Promotions,
+    ];
+
+    /// Numeric index `0..6`.
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Primary => 0,
+            Self::Purchases => 1,
+            Self::Social => 2,
+            Self::Updates => 3,
+            Self::Forums => 4,
+            Self::Promotions => 5,
+        }
+    }
+
+    /// Convert class index `0..6` into [`MailCategory`].
+    #[inline]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Primary,
+            1 => Self::Purchases,
+            2 => Self::Social,
+            3 => Self::Updates,
+            4 => Self::Forums,
+            _ => Self::Promotions,
+        }
+    }
+
+    /// Canonical `snake_case` category identifier.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Purchases => "purchases",
+            Self::Social => "social",
+            Self::Updates => "updates",
+            Self::Forums => "forums",
+            Self::Promotions => "promotions",
+        }
+    }
+}
+
+impl std::fmt::Display for MailCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Six-way inbox categorization assessment (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryAssessment {
+    /// Predicted inbox category.
+    pub category: MailCategory,
+    /// Calibrated softmax probability of `category` in basis points (`0..=10_000`).
+    pub confidence_bps: u16,
+}
+
+impl Zeroize for CategoryAssessment {
+    fn zeroize(&mut self) {
+        self.category = MailCategory::Primary;
+        self.confidence_bps = 0;
+    }
+}
+
+/// Combined verdict (Track 1 phishing/BEC safety + Track 2 spam folding + 6-way inbox category).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardVerdict {
     /// Schema version (`1`).
@@ -382,6 +488,9 @@ pub struct GuardVerdict {
     pub phishing: PhishingAssessment,
     /// Track 2: Unwanted / spam assessment.
     pub spam: SpamAssessment,
+    /// Six-way Gmail-style inbox category assessment.
+    #[serde(default)]
+    pub category: CategoryAssessment,
     /// Optional explicit user override (`"spam"` or `"not_spam"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_verdict: Option<FeedbackLabel>,
@@ -396,6 +505,7 @@ impl Default for GuardVerdict {
             reset_epoch: 0,
             phishing: PhishingAssessment::default(),
             spam: SpamAssessment::default(),
+            category: CategoryAssessment::default(),
             user_verdict: None,
         }
     }
@@ -425,6 +535,7 @@ impl GuardVerdict {
                 self.phishing.level
             },
             spam_flagged: self.spam.flagged,
+            category: self.category.category,
             reason_codes: codes,
         }
     }
@@ -435,6 +546,7 @@ impl Zeroize for GuardVerdict {
         self.reset_epoch = 0;
         self.phishing.zeroize();
         self.spam.zeroize();
+        self.category.zeroize();
         self.user_verdict = None;
     }
 }
@@ -450,6 +562,8 @@ pub struct RedactedAgentGuard {
     pub phishing_level: RiskLevel,
     /// Whether flagged as suspected spam.
     pub spam_flagged: bool,
+    /// Six-way inbox category (`primary`, `purchases`, `social`, `updates`, `forums`, `promotions`).
+    pub category: MailCategory,
     /// Pure enum codes without any body/header string parameters.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reason_codes: Vec<GuardReasonCode>,

@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "mail_model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "icu_normalizer",
  "idna",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "mailmodel-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mail_model",
  "serde_json",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "mailmodel-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mail_model",
  "serde",

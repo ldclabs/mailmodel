@@ -1,6 +1,7 @@
 //! Policy fusion engine combining Track 1 deterministic phishing rules, the Domain-Self-Consistent
 //! Transactional Guardrail, Correspondent trust, L3 edge reputation, and CRDT online learning.
 
+use crate::category::evaluate_category;
 use crate::html::{HtmlFacts, read_html};
 use crate::links::{
     ParsedSender, is_builtin_dmarc_trusted, is_cheap_promo_gtld, is_freemail_domain,
@@ -17,8 +18,9 @@ use crate::text::{
     extract_display_name_words, normalize,
 };
 use crate::types::{
-    CorrespondentOracle, ENGINE_REV, FeedbackLabel, GuardMessage, GuardReason, GuardReasonCode,
-    GuardVerdict, MessageSource, PhishingAssessment, RiskLevel, SpamAssessment, VERDICT_VERSION,
+    CategoryAssessment, CorrespondentOracle, ENGINE_REV, FeedbackLabel, GuardMessage, GuardReason,
+    GuardReasonCode, GuardVerdict, MessageSource, PhishingAssessment, RiskLevel, SpamAssessment,
+    VERDICT_VERSION,
 };
 
 /// Bit indices of the 32 document-level dense calibration features in `DMG4`.
@@ -464,6 +466,7 @@ pub fn evaluate(
             reset_epoch,
             phishing: PhishingAssessment::default(),
             spam: SpamAssessment::default(),
+            category: CategoryAssessment::default(),
             user_verdict: None,
         };
     }
@@ -502,6 +505,18 @@ pub fn evaluate(
         user_verdict,
     );
 
+    // Track 3: Six-way Gmail-style inbox category classification.
+    let vis_body = visible_body(extracted.html.as_ref(), msg.text);
+    let category = evaluate_category(
+        msg,
+        &extracted.sender,
+        extracted.html.as_ref(),
+        &extracted.links,
+        &extracted.text,
+        &vis_body,
+        oracle,
+    );
+
     GuardVerdict {
         v: VERDICT_VERSION,
         engine_rev: ENGINE_REV,
@@ -509,6 +524,7 @@ pub fn evaluate(
         reset_epoch,
         phishing,
         spam,
+        category,
         user_verdict: user_verdict.filter(|label| *label != FeedbackLabel::Allowed),
     }
 }

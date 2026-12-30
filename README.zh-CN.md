@@ -2,13 +2,14 @@
 
 [English](README.md)
 
-**`mailmodel`** 是一个纯 Rust 实现的超轻量、零外联邮件安全、反钓鱼、BEC 形近域名检测、单遍 HTML 阅读净化与个性化垃圾邮件识别模型，同时提供逐字节一致的 **Rust**、**TypeScript / WebAssembly** 与 **Python** 软件包。
+**`mailmodel`** 是一个纯 Rust 实现的超轻量、零外联邮件安全、反钓鱼、BEC 形近域名检测、单遍 HTML 阅读净化、个性化垃圾邮件识别与 **Gmail 风格六类收件箱自动分类**模型，同时提供逐字节一致的 **Rust**、**TypeScript / WebAssembly** 与 **Python** 软件包。
 
-- **极小且极快**：内置 `DMG3` 双头非线性量化模型仅 **258.2 KiB**（`spam_words.bin`，仅含哈希槽 `u8` 索引与浮点校准参数，不含任何明文词表或邮箱地址）；单封邮件（含 MIME 解析与 HTML 净化）中位耗时约 **0.15–0.6 ms**。
+- **极小且极快**：内置 `DMG4` 双头 4-bit 量化垃圾邮件模型仅 **256.4 KiB**（`spam_words.bin`，`262,144` 个双头 4-bit 槽位）+ `MMC1` 六分类模型 **48.1 KiB**（`category_words.bin`，`16,384` 个六分类 4-bit 槽位），合计仅 **~304.5 KiB**（不含任何明文词表或邮箱地址）；单封邮件（含 MIME 解析、HTML 净化、钓鱼检测、垃圾判定与六分类）中位耗时约 **0.2–0.6 ms**。
 - **零网络请求、零运行时外部依赖**：可直接嵌入桌面/移动邮件客户端、SMTP 网关/Milter、Cloudflare Email Workers、浏览器、Python 后端以及 AI Mail Agent 沙箱前置防火墙。
-- **双轨解耦架构（避免单一概率模型误伤验证码与账单）**：
+- **三轨解耦架构（避免单一概率模型误伤验证码与账单）**：
   - **轨道 1（`phishing` 确定性安全告警）**：锚文本域名欺骗检测（自动剥离 Proofpoint、Safe Links、AWS SES `/L0/` 等多层追踪改写）、UTS #39 视觉骨架同形字与往来联系人仿冒域（如 `acme-billing.com` 仿冒 `acme.com`）、品牌与邮箱管理员冒充、云存储静态钓鱼页、带密码提示的加密压缩包诱饵、零外链二维码 2FA 钓鱼（Quishing）、内嵌表单与高危双扩展名附件拦截。
-  - **轨道 2（`spam` 统计与个性化折叠）**：`DMG3` 双头模型（通用头 + 专用于区分 `List-Unsubscribe` 正常周报与灰产群发的去混淆副头）、24 词滑窗局部爆发池化、24 维无碰撞长度不变稠密结构特征、**域名自洽交易信免误伤护栏**（保护陌生初创服务与商户发出的正规验证码、收据和电子发票），以及可选的**跨设备无冲突合并（CRDT）个性化在线学习器**（`OnlineLearner`）。
+  - **轨道 2（`spam` 统计与个性化折叠）**：`DMG4` 双头 4-bit 模型（`180,224` 词槽 + `49,152` 相邻二元词组槽 + `32,768` Top-8 跨段落见证词对槽 + `32` 维长度不变稠密结构特征 + 28 词首段显著度超额池化 + 24 词滑窗局部爆发池化，经锚定非对称离散坐标下降精调）、**域名自洽交易信免误伤护栏**，以及可选的**跨设备无冲突合并（CRDT）个性化在线学习器**（`OnlineLearner`）。
+  - **轨道 3（`category` Gmail 风格六类收件箱分类）**：开箱支持 **`primary`（主要）**、**`purchases`（购物）**、**`social`（社交）**、**`updates`（动态）**、**`forums`（论坛）**、**`promotions`（推广）** 六类自动归类与置信度输出（`confidence_bps`），融合 RFC 2369/2919/3834 协议头特征、平台与角色词法及 `MMC1` 多分类残差模型。
 - **默认安全与 AI Agent 脱敏**：未显式验证的 `From:` 绝不自动享有内置品牌豁免；`score_eml` 直接解析顶层 RFC 5322 `Authentication-Results` 与首个外部公网 `Received` 跳点；单遍 HTML 净化器自动剔除隐藏 CSS 预览文字与脚本，支持零明文脱敏摘要（`redacted_for_agent`）。
 
 ---
@@ -64,6 +65,7 @@ verdict = mailmodel.score(
 )
 assert not mailmodel.has_phishing_warning(verdict)
 assert not verdict["spam"]["flagged"]
+assert verdict["category"]["category"] == "updates"
 
 with open("sample.eml", "rb") as f:
     eml_verdict = mailmodel.score_eml(f.read(), default_auth="none")
@@ -73,7 +75,7 @@ with open("sample.eml", "rb") as f:
 
 ```toml
 [dependencies]
-mail_model = "0.1"
+mail_model = "0.2"
 ```
 
 ---

@@ -7,7 +7,8 @@ use crate::online::MailGuardStateV1;
 use crate::policy::evaluate;
 use crate::skeleton::DomainLook;
 use crate::types::{
-    AttachmentMeta, CorrespondentOracle, GuardMessage, GuardVerdict, TransportAuth,
+    AttachmentMeta, CategoryAssessment, CorrespondentOracle, GuardMessage, GuardVerdict,
+    TransportAuth,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +66,18 @@ pub struct MessageInput {
     /// True when `List-Unsubscribe` or `List-Id` headers are present.
     #[serde(default, alias = "hasListHeaders")]
     pub has_list_headers: bool,
+    /// True when `List-Id`, `Mailing-List`, or `X-Mailing-List` headers are present.
+    #[serde(default, alias = "hasListId")]
+    pub has_list_id: bool,
+    /// True when `List-Post` (not `NO`) or `Precedence: list` headers are present.
+    #[serde(default, alias = "hasListPost")]
+    pub has_list_post: bool,
+    /// True when `List-Unsubscribe` header is present.
+    #[serde(default, alias = "hasListUnsubscribe")]
+    pub has_list_unsubscribe: bool,
+    /// True when `Auto-Submitted` (not `no`) or `Precedence: bulk` headers are present.
+    #[serde(default, alias = "isAutoSubmitted")]
+    pub is_auto_submitted: bool,
     /// True when `In-Reply-To` or `References` headers are present.
     #[serde(default, alias = "hasThreadHeaders")]
     pub has_thread_headers: bool,
@@ -108,6 +121,10 @@ impl Default for MessageInput {
             body_present: true,
             attachments: Vec::new(),
             has_list_headers: false,
+            has_list_id: false,
+            has_list_post: false,
+            has_list_unsubscribe: false,
+            is_auto_submitted: false,
             has_thread_headers: false,
             is_ai_origin: false,
             sender_verified: None,
@@ -175,7 +192,13 @@ impl MessageInput {
             raw_html: self.html.as_deref(),
             body_present: self.body_present,
             attachments: &att_meta,
-            has_list_headers: self.has_list_headers,
+            has_list_headers: self.has_list_headers
+                || self.has_list_id
+                || self.has_list_unsubscribe,
+            has_list_id: self.has_list_id,
+            has_list_post: self.has_list_post,
+            has_list_unsubscribe: self.has_list_unsubscribe,
+            is_auto_submitted: self.is_auto_submitted,
             has_thread_headers: self.has_thread_headers,
             is_ai_origin: self.is_ai_origin,
             auth: self.resolved_auth(),
@@ -308,6 +331,11 @@ impl CorrespondentOracle for TrustContext {
 pub fn score(input: &MessageInput) -> GuardVerdict {
     let trust = input.build_trust_context();
     input.with_guard_message(|msg| evaluate(msg, &trust, None, None))
+}
+
+/// Return the 6-way Gmail-style inbox category assessment for `input`.
+pub fn classify_category(input: &MessageInput) -> CategoryAssessment {
+    score(input).category
 }
 
 /// Evaluate a structured [`MessageInput`] with a per-mailbox CRDT [`MailGuardStateV1`].

@@ -1,4 +1,5 @@
 import type {
+  CategoryAssessment,
   EmlOptions,
   FeedbackLabel,
   GuardVerdict,
@@ -42,7 +43,7 @@ interface WasmExports {
 }
 
 export const VERDICT_VERSION = 1;
-export const ENGINE_REV = 4;
+export const ENGINE_REV = 5;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -192,6 +193,11 @@ export function score(input: MessageInput): GuardVerdict {
   );
 }
 
+/** Classify a structured email into one of the 6 Gmail-style inbox categories. */
+export function classifyCategory(input: MessageInput): CategoryAssessment {
+  return score(input).category;
+}
+
 /** Score raw RFC 5322 `.eml` bytes (or string) with automatic `Authentication-Results` parsing. */
 export function scoreEml(
   rawEml: Uint8Array | ArrayBuffer | string,
@@ -210,6 +216,14 @@ export function scoreEml(
       )
     )
   );
+}
+
+/** Classify raw RFC 5322 `.eml` bytes (or string) into one of the 6 Gmail-style inbox categories. */
+export function classifyCategoryEml(
+  rawEml: Uint8Array | ArrayBuffer | string,
+  options?: EmlOptions
+): CategoryAssessment {
+  return scoreEml(rawEml, options).category;
 }
 
 /** Sanitize email HTML in a single pass and extract visible text and structural facts. */
@@ -239,7 +253,7 @@ export class OnlineLearner {
     this.state = options?.state ?? null;
   }
 
-  /** Score a structured message using both the static `DMG3` model and learned user feedback. */
+  /** Score a structured message using both the static `DMG4` model and learned user feedback. */
   score(input: MessageInput, messageId?: string): GuardVerdict {
     const wasm = ensureExports();
     const req = encoder.encode(
@@ -258,7 +272,7 @@ export class OnlineLearner {
     );
   }
 
-  /** Score raw `.eml` bytes using both the static `DMG3` model and learned user feedback. */
+  /** Score raw `.eml` bytes using both the static `DMG4` model and learned user feedback. */
   scoreEml(
     rawEml: Uint8Array | ArrayBuffer | string,
     options?: EmlOptions,

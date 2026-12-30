@@ -8,6 +8,8 @@ import {
   ENGINE_REV,
   OnlineLearner,
   VERDICT_VERSION,
+  classifyCategory,
+  classifyCategoryEml,
   engineVersion,
   hasPhishingWarning,
   sanitizeHtml,
@@ -172,4 +174,74 @@ test("all 76 .eml fixtures match verdicts.jsonl byte-for-byte in TypeScript WASM
 
   assert.equal(actual.length, 76);
   assert.deepEqual(actual, expectedLines);
+});
+
+test("6-way Gmail inbox categorization classifies primary, purchases, social, updates, forums, and promotions", () => {
+  assert.equal(
+    classifyCategory({
+      subject: "Re: Q3 roadmap notes",
+      from: "Alice Chen <alice@partner.org>",
+      text: "Let's review the draft tomorrow morning.",
+      hasThreadHeaders: true,
+      senderVerified: true,
+      knownCorrespondents: ["Alice Chen <alice@partner.org>"],
+    }).category,
+    "primary"
+  );
+
+  assert.equal(
+    classifyCategory({
+      subject: "Your order #90412 has shipped",
+      from: "Orders <orders@kilnclay.example>",
+      text: "Thank you for your order! Tracking number: SF1029384756.",
+      senderVerified: true,
+    }).category,
+    "purchases"
+  );
+
+  assert.equal(
+    classifyCategory({
+      subject: "Jonas Lind followed you",
+      from: "X <info@twitter.com>",
+      text: "Jonas Lind started following you and liked your post.",
+      hasListUnsubscribe: true,
+      senderVerified: true,
+    }).category,
+    "social"
+  );
+
+  assert.equal(
+    classifyCategory({
+      subject: "Verification code: 492817",
+      from: "Security <noreply@xinghe-cloud.example>",
+      text: "Your verification code is 492817. Do not share this code.",
+      senderVerified: true,
+    }).category,
+    "updates"
+  );
+
+  const forumEml = [
+    "From: Bob <bob@contributor.org>",
+    "To: dev@airflow.apache.org",
+    "Subject: [DISCUSS] Release 3.1 timeline",
+    "List-Id: <dev.airflow.apache.org>",
+    "List-Post: <mailto:dev@airflow.apache.org>",
+    "",
+    "Here is the proposed release schedule.",
+  ].join("\r\n");
+  assert.equal(
+    classifyCategoryEml(forumEml, { defaultAuth: "pass" }).category,
+    "forums"
+  );
+
+  assert.equal(
+    classifyCategory({
+      subject: "Black Friday: 50% off annual plans",
+      from: "Deals <offers@cedarpress.example>",
+      text: "Limited time offer! Use promo code SAVE50 to claim 50% off.",
+      hasListUnsubscribe: true,
+      senderVerified: true,
+    }).category,
+    "promotions"
+  );
 });

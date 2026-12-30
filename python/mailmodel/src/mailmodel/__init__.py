@@ -7,11 +7,13 @@ import ctypes
 import json
 import pathlib
 import sys
-from typing import Any, Mapping, Sequence, TypedDict
+from typing import Any, Literal, Mapping, Sequence, TypedDict
 
 __all__ = [
     "VERDICT_VERSION",
     "ENGINE_REV",
+    "MailCategory",
+    "CategoryAssessment",
     "GuardVerdict",
     "SanitizedHtml",
     "OnlineLearner",
@@ -19,11 +21,27 @@ __all__ = [
     "has_phishing_warning",
     "score",
     "score_eml",
+    "classify_category",
+    "classify_category_eml",
     "sanitize_html",
 ]
 
 VERDICT_VERSION = 1
-ENGINE_REV = 4
+ENGINE_REV = 5
+
+MailCategory = Literal[
+    "primary",
+    "purchases",
+    "social",
+    "updates",
+    "forums",
+    "promotions",
+]
+
+
+class CategoryAssessment(TypedDict):
+    category: MailCategory
+    confidence_bps: int
 
 
 class GuardReason(TypedDict, total=False):
@@ -52,6 +70,7 @@ class GuardVerdict(TypedDict, total=False):
     reset_epoch: int
     phishing: PhishingAssessment
     spam: SpamAssessment
+    category: CategoryAssessment
     user_verdict: str
 
 
@@ -247,6 +266,29 @@ def score_eml(
         lib,
         lib.mailmodel_score_eml(eml_bytes, len(eml_bytes), opts, len(opts)),
     )
+
+
+def classify_category(
+    message: Mapping[str, Any] | None = None, **kwargs: Any
+) -> CategoryAssessment:
+    """Classify a structured email into one of the 6 Gmail-style inbox categories."""
+    return score(message, **kwargs)["category"]
+
+
+def classify_category_eml(
+    raw_eml: bytes | bytearray | memoryview | str,
+    *,
+    default_auth: str = "none",
+    trusted_senders: Sequence[str] = (),
+    known_correspondents: Sequence[str] = (),
+) -> CategoryAssessment:
+    """Classify raw RFC 5322 `.eml` bytes into one of the 6 Gmail-style inbox categories."""
+    return score_eml(
+        raw_eml,
+        default_auth=default_auth,
+        trusted_senders=trusted_senders,
+        known_correspondents=known_correspondents,
+    )["category"]
 
 
 def sanitize_html(html: str, *, allow_remote_images: bool = False) -> SanitizedHtml:

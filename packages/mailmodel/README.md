@@ -1,10 +1,10 @@
 # mailmodel TypeScript / WebAssembly SDK
 
-Zero-dependency TypeScript and JavaScript SDK for **`mailmodel`** — a compact statistical (`DMG3`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, and CRDT online learning engine compiled from Rust to WebAssembly.
+Zero-dependency TypeScript and JavaScript SDK for **`mailmodel`** — a compact statistical (`DMG4` + `MMC1`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine compiled from Rust to WebAssembly.
 
 - **Zero runtime dependencies**: Plain ESM + self-contained `.wasm` binary + full TypeScript `.d.ts` declarations.
 - **Universal runtime support**: Runs identically in **Node.js 20+**, **Cloudflare Email Workers**, **Deno**, **Bun**, and **Browsers** (no native C++ addons or `"node:fs"` bundler errors).
-- **Sub-millisecond**: ~0.3 ms median per `.eml` message (RFC 5322 MIME parsing, HTML sanitization, phishing rules, and `DMG3` two-head scoring included).
+- **Sub-millisecond**: ~0.3 ms median per `.eml` message (RFC 5322 MIME parsing, HTML sanitization, phishing rules, `DMG4` two-head spam scoring, and 6-way inbox categorization included).
 
 ## Installation
 
@@ -82,6 +82,7 @@ if (hasPhishingWarning(verdict)) {
 if (verdict.spam.flagged) {
   console.info("Folded as spam:", verdict.spam.probability_bps, verdict.spam.reasons);
 }
+console.info("Inbox category:", verdict.category.category, verdict.category.confidence_bps);
 ```
 
 #### Passing Edge Reputation (`auth`)
@@ -190,6 +191,8 @@ const restored = new OnlineLearner({ seed: "user-specific-secret-salt", state: s
 | `spam.probability_bps` | `number` (`0..10000`) | Spam probability in basis points (`9000` = `90.00%`) |
 | `spam.protected_known_or_transactional` | `boolean?` | `true` when protected by correspondent trust or domain-self-consistent transactional guardrail |
 | `spam.reasons` | `GuardReason[]` | Reason codes explaining spam classification (`spam_wording`, `disguised_word`, `link_stored_page`, `mx_blocklist_hit`, `personal_learner_spam`) |
+| `category.category` | `"primary" \| "purchases" \| "social" \| "updates" \| "forums" \| "promotions"` | Six-way Gmail-style inbox category (`classifyCategory()` / `classifyCategoryEml()` also return `category` directly) |
+| `category.confidence_bps` | `number` (`0..10000`) | Softmax confidence of `category.category` in basis points |
 
 ## License
 

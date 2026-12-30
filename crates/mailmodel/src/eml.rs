@@ -6,7 +6,9 @@ use crate::links::{parse_sender, registrable_domain};
 use crate::online::MailGuardStateV1;
 use crate::policy::evaluate;
 use crate::sdk::{MessageInput, OwnedAttachment, TrustContext};
-use crate::types::{GuardReason, GuardReasonCode, GuardVerdict, RiskLevel, TransportAuth};
+use crate::types::{
+    GuardReason, GuardReasonCode, GuardVerdict, MailCategory, RiskLevel, TransportAuth,
+};
 use mail_parser::{AddressList, HeaderName, MessageParser, PartKind, PartRole};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -106,8 +108,34 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
         .next()
         .is_some();
     let has_thread_headers = in_reply_to.is_some() || has_references;
-    let has_list_headers = message.headers().get(HeaderName::ListUnsubscribe).is_some()
-        || message.headers().get(HeaderName::ListId).is_some();
+    let has_list_unsubscribe = message.headers().get(HeaderName::ListUnsubscribe).is_some();
+    let has_list_id = message.headers().get(HeaderName::ListId).is_some()
+        || first_header(raw, "mailing-list").is_some()
+        || first_header(raw, "x-mailing-list").is_some();
+    let list_post_val = message
+        .headers()
+        .get(HeaderName::ListPost)
+        .map(|f| {
+            String::from_utf8_lossy(f.raw_value())
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .or_else(|| first_header(raw, "list-post").map(|v| v.to_ascii_lowercase()));
+    let precedence = first_header(raw, "precedence")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let has_list_post = list_post_val
+        .as_deref()
+        .is_some_and(|v| v.contains("mailto:"));
+    let auto_sub = first_header(raw, "auto-submitted")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_auto_submitted = (!auto_sub.is_empty() && auto_sub != "no")
+        || first_header(raw, "x-auto-response-suppress").is_some()
+        || precedence.contains("bulk")
+        || precedence.contains("auto_reply")
+        || precedence.contains("junk");
+    let has_list_headers = has_list_unsubscribe || has_list_id;
 
     let text_body = join_bodies(message.text_body().filter_map(|part| {
         match part.kind() {
@@ -189,6 +217,10 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
             body_present: true,
             attachments,
             has_list_headers,
+            has_list_id,
+            has_list_post,
+            has_list_unsubscribe,
+            is_auto_submitted,
             has_thread_headers,
             is_ai_origin: false,
             sender_verified: None,
@@ -675,6 +707,153 @@ pub fn each_message(path: &Path, run: &mut dyn FnMut(&str, &[u8])) -> io::Result
         messages_in_file(&file, &name, run)?;
     }
     Ok(())
+}
+
+/// Extract a ground-truth [`MailCategory`] from a Google Takeout `X-Gmail-Labels` header, if present.
+/// When Gmail attaches a specific sub-category (`Purchases`, `Social`, `Forums`, `Promotions`)
+/// alongside broad `Updates` or `Primary`, the more specific category takes precedence.
+pub fn extract_takeout_category_label(raw: &[u8]) -> Option<MailCategory> {
+    let mut best: Option<MailCategory> = None;
+    let rank = |c: MailCategory| -> u8 {
+        match c {
+            MailCategory::Purchases => 6,
+            MailCategory::Social => 5,
+            MailCategory::Forums => 4,
+            MailCategory::Promotions => 3,
+            MailCategory::Updates => 2,
+            MailCategory::Primary => 1,
+        }
+    };
+    for val in headers_named(raw, "x-gmail-labels") {
+        let decoded = decode_rfc2047_utf8(&val);
+        for raw_tag in decoded.split(',') {
+            let tag = raw_tag.trim().trim_matches('"');
+            let mapped = match tag {
+                "类别：个人" | "类别:个人" | "Category Personal" | "Primary" => {
+                    Some(MailCategory::Primary)
+                }
+                "类别：购买交易"
+                | "类别:购买交易"
+                | "类别：购物"
+                | "类别:购物"
+                | "Category Purchases" => Some(MailCategory::Purchases),
+                "类别：社交" | "类别:社交" | "Category Social" => {
+                    Some(MailCategory::Social)
+                }
+                "类别：更新" | "类别:更新" | "类别：动态" | "类别:动态" | "Category Updates" => {
+                    Some(MailCategory::Updates)
+                }
+                "类别：论坛" | "类别:论坛" | "Category Forums" => {
+                    Some(MailCategory::Forums)
+                }
+                "类别：推广" | "类别:推广" | "类别：促销" | "类别:促销" | "Category Promotions" => {
+                    Some(MailCategory::Promotions)
+                }
+                _ => None,
+            };
+            if let Some(c) = mapped
+                && best.is_none_or(|cur| rank(c) > rank(cur))
+            {
+                best = Some(c);
+            }
+        }
+    }
+    best
+}
+
+fn decode_rfc2047_utf8(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut last_was_encoded = false;
+    while let Some(start) = rest.find("=?") {
+        let prefix = &rest[..start];
+        if !(last_was_encoded && prefix.chars().all(char::is_whitespace)) {
+            out.push_str(prefix);
+        }
+        let after_q1 = &rest[start + 2..];
+        let Some(q2) = after_q1.find('?') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let after_q2 = &after_q1[q2 + 1..];
+        let Some(q3) = after_q2.find('?') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let encoding = &after_q2[..q3];
+        let after_q3 = &after_q2[q3 + 1..];
+        let Some(end) = after_q3.find("?=") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let payload = &after_q3[..end];
+        let bytes = if encoding.eq_ignore_ascii_case("b") {
+            decode_b64_simple(payload)
+        } else if encoding.eq_ignore_ascii_case("q") {
+            decode_q_simple(payload)
+        } else {
+            payload.as_bytes().to_vec()
+        };
+        out.push_str(&String::from_utf8_lossy(&bytes));
+        rest = &after_q3[end + 2..];
+        last_was_encoded = true;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_q_simple(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'_' {
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'='
+            && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn decode_b64_simple(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &byte in s.as_bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn collect_files(folder: &Path, files: &mut Vec<std::path::PathBuf>) -> io::Result<()> {

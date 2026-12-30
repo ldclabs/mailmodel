@@ -1,6 +1,6 @@
 [project]
 name = "mail-model"
-version = "0.1.0"
+version = "0.2.0"
 description = "Compact statistical and heuristic email spam, phishing, BEC lookalike, and HTML sanitization model"
 readme = "README.md"
 requires-python = ">=3.10"

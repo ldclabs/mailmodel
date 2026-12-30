@@ -7,6 +7,7 @@
 //!   spam classification ([`SpamAssessment`]);
 //! - Provides prose-free redaction ([`GuardVerdict::redacted_for_agent`]) safe for sandboxed AI mail agents.
 
+pub mod category;
 #[cfg(feature = "eml")]
 pub mod eml;
 pub mod html;
@@ -24,8 +25,8 @@ pub mod types;
 #[cfg(feature = "eml")]
 pub use eml::{
     AssumedAuth, EmlOptions, ParsedEml, SampleLabel, SampleVerdict, changes, each_message,
-    extract_transport_auth, is_suspicious_helo, parse_eml, receiving_hop_reputation, score_eml,
-    score_eml_with_context,
+    extract_takeout_category_label, extract_transport_auth, is_suspicious_helo, parse_eml,
+    receiving_hop_reputation, score_eml, score_eml_with_context,
 };
 pub use identity::person_key;
 pub use online::{
@@ -37,11 +38,13 @@ pub use policy::{
     is_domain_self_consistent_transactional,
 };
 pub use sdk::{
-    MessageInput, OwnedAttachment, TrustContext, sanitize_html, score, score_with_state,
+    MessageInput, OwnedAttachment, TrustContext, classify_category, sanitize_html, score,
+    score_with_state,
 };
 pub use skeleton::{DomainLook, is_lookalike_domain, primary_domain_label, visual_skeleton};
 pub use types::{
-    AttachmentMeta, CorrespondentOracle, ENGINE_REV, EmptyOracle, FeedbackLabel, GuardMessage,
-    GuardReason, GuardReasonCode, GuardVerdict, MessageSource, PhishingAssessment,
-    RedactedAgentGuard, RiskLevel, SpamAssessment, TransportAuth, VERDICT_VERSION,
+    AttachmentMeta, CategoryAssessment, CorrespondentOracle, ENGINE_REV, EmptyOracle,
+    FeedbackLabel, GuardMessage, GuardReason, GuardReasonCode, GuardVerdict, MailCategory,
+    MessageSource, PhishingAssessment, RedactedAgentGuard, RiskLevel, SpamAssessment,
+    TransportAuth, VERDICT_VERSION,
 };

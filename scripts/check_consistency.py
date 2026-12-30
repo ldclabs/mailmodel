@@ -51,6 +51,14 @@ def main() -> int:
         print(f"Missing or truncated weights file: {weights}", file=sys.stderr)
         return 1
 
+    cat_weights = ROOT / "crates/mailmodel/src/category_words.bin"
+    if not cat_weights.is_file() or cat_weights.stat().st_size < 32768:
+        print(
+            f"Missing or truncated category weights file: {cat_weights}",
+            file=sys.stderr,
+        )
+        return 1
+
     root_readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for rel in (
         "crates/mailmodel/README.md",
@@ -69,7 +77,8 @@ def main() -> int:
             return 1
 
     print(
-        f"Consistency OK: mailmodel v{rs_version}, ENGINE_REV={rs_rev}, weights={weights.stat().st_size} bytes"
+        f"Consistency OK: mailmodel v{rs_version}, ENGINE_REV={rs_rev}, "
+        f"spam_words={weights.stat().st_size}B, category_words={cat_weights.stat().st_size}B"
     )
     return 0
 

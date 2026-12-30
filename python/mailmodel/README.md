@@ -1,6 +1,6 @@
 # mail-model (`mailmodel`) Python SDK
 
-Zero-dependency Python SDK for **`mailmodel`** — a compact statistical (`DMG3`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, and CRDT online learning engine written in Rust.
+Zero-dependency Python SDK for **`mailmodel`** — a compact statistical (`DMG4` + `MMC1`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine written in Rust.
 
 - **Zero runtime dependencies**: Uses Python's standard-library `ctypes` over the bundled `libmailmodel` native shared library (`py3-none-<platform>` wheel — compatible across **Python 3.10 through 3.15+**, free-threaded Python, and PyPy without CPython C-API version lock-in).
 - **Automatic GIL release**: Every native scoring, `.eml` parsing, and HTML sanitization call releases the Python GIL automatically, scaling linearly across multi-threaded FastAPI, Gunicorn, Celery, or `asyncio.to_thread` workers.
@@ -49,6 +49,8 @@ if mailmodel.has_phishing_warning(verdict):
 
 if verdict["spam"]["flagged"]:
     print("Suspected spam:", verdict["spam"]["probability_bps"], verdict["spam"].get("reasons", []))
+
+print("Category:", verdict["category"]["category"], verdict["category"]["confidence_bps"])
 ```
 
 Authenticated first-party transactional emails (verification codes, payment receipts, e-invoices) whose links and `Reply-To` stay on the sender's own domain are automatically protected from statistical false positives:
@@ -142,7 +144,7 @@ restored = mailmodel.OnlineLearner(seed="mailbox-secret-salt", state=json.loads(
 ```python
 {
     "v": 1,
-    "engine_rev": 3,
+    "engine_rev": 5,
     "body_evaluated": True,
     "phishing": {
         "level": "none" | "low" | "medium" | "high",
@@ -155,6 +157,10 @@ restored = mailmodel.OnlineLearner(seed="mailbox-secret-salt", state=json.loads(
         "flagged": False,
         "protected_known_or_transactional": True,  # present when True
         "reasons": [{"code": "spam_wording"}],
+    },
+    "category": {
+        "category": "primary" | "purchases" | "social" | "updates" | "forums" | "promotions",
+        "confidence_bps": 8450,  # 0..10000
     },
 }
 ```

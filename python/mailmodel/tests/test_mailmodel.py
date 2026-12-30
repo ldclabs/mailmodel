@@ -165,6 +165,69 @@ class MailModelTests(unittest.TestCase):
         self.assertEqual(len(actual), 76)
         self.assertEqual(actual, expected)
 
+    def test_six_gmail_categories(self) -> None:
+        self.assertEqual(
+            mailmodel.classify_category(
+                subject="Re: Contract redlines",
+                from_="Alice Chen <alice@partner.org>",
+                text="Hi Bob, please see my notes inline.",
+                has_thread_headers=True,
+                sender_verified=True,
+                known_correspondents=["Alice Chen <alice@partner.org>"],
+            )["category"],
+            "primary",
+        )
+        self.assertEqual(
+            mailmodel.classify_category(
+                subject="您的订单已发货",
+                from_="商城 <orders@shop.example>",
+                text="感谢您的购买，运单号 SF12345678，正在派送。",
+                sender_verified=True,
+            )["category"],
+            "purchases",
+        )
+        self.assertEqual(
+            mailmodel.classify_category(
+                subject="Marta commented on your post",
+                from_="Facebook <notification@facebookmail.com>",
+                text="Marta Silva commented on your photo.",
+                has_list_unsubscribe=True,
+                sender_verified=True,
+            )["category"],
+            "social",
+        )
+        self.assertEqual(
+            mailmodel.classify_category(
+                subject="安全提醒：您的验证码为 391042",
+                from_="安全中心 <noreply@cloud.example>",
+                text="您的登录验证码为 391042，请勿泄露。",
+                sender_verified=True,
+            )["category"],
+            "updates",
+        )
+        forum_eml = (
+            b"From: Dev <dev@contributor.org>\r\n"
+            b"To: users@tomcat.apache.org\r\n"
+            b"Subject: [ANN] Tomcat connector tuning\r\n"
+            b"List-Id: <users.tomcat.apache.org>\r\n"
+            b"List-Post: <mailto:users@tomcat.apache.org>\r\n\r\n"
+            b"Thread follow-up on NIO2 keepalive settings.\r\n"
+        )
+        self.assertEqual(
+            mailmodel.classify_category_eml(forum_eml, default_auth="pass")["category"],
+            "forums",
+        )
+        self.assertEqual(
+            mailmodel.classify_category(
+                subject="Limited time offer: 35% off Pro plan",
+                from_="Marketing <promo@saas.example>",
+                text="Use discount code PRO35 today to save 35% off.",
+                has_list_unsubscribe=True,
+                sender_verified=True,
+            )["category"],
+            "promotions",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
