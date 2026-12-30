@@ -73,7 +73,7 @@ with open("sample.eml", "rb") as f:
 
 ```toml
 [dependencies]
-mailmodel = { git = "https://github.com/ldclabs/mailmodel" }
+mail_model = "0.1"
 ```
 
 ---

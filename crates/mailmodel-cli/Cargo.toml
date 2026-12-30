@@ -13,5 +13,5 @@ name = "mailmodel"
 path = "src/main.rs"
 
 [dependencies]
-mailmodel = { path = "../mailmodel", features = ["eml"] }
+mail_model = { path = "../mailmodel", features = ["eml"] }
 serde_json.workspace = true

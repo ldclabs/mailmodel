@@ -1,4 +1,4 @@
-use mailmodel::{
+use mail_model::{
     AttachmentMeta, CorrespondentOracle, EmptyOracle, GuardMessage, GuardReasonCode,
     MailGuardStateV1, MessageSource, RiskLevel, TransportAuth, derive_guard_salt, evaluate,
     is_lookalike_domain, person_key, text::analyze_text,
@@ -944,12 +944,12 @@ fn a_link_that_carries_the_readers_address_in_its_fragment_is_a_phishing_kit() {
     assert!(carries(
         "https://x1.r.us-east-1.awstrack.me/L0/https:%2F%2Fpaperflow.net%2Fv%23bob%40corp.org/1/0100018f"
     ));
-    let ses_pdf = mailmodel::links::parse_link(
+    let ses_pdf = mail_model::links::parse_link(
         "https://x1.r.us-east-1.awstrack.me/L0/https:%2F%2Fstorage.googleapis.com%2Facme%2Finvoice.pdf/1/0100018f",
     )
     .unwrap();
     assert!(!ses_pdf.is_stored_page);
-    let ses_root = mailmodel::links::parse_link(
+    let ses_root = mail_model::links::parse_link(
         "https://x1.r.us-east-1.awstrack.me/L0/https:%2F%2Fpaypal.com/1/0100018f",
     )
     .unwrap();
@@ -967,7 +967,7 @@ fn a_link_that_carries_the_readers_address_in_its_fragment_is_a_phishing_kit() {
 fn rewriting_preserves_userinfo_and_tracking_requires_the_real_author() {
     let rewritten = "https://paperflow.net@www.google.com/url?q=https%3A%2F%2Fpaperflow.net";
     assert!(
-        mailmodel::links::parse_link(rewritten)
+        mail_model::links::parse_link(rewritten)
             .unwrap()
             .has_userinfo
     );

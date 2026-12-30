@@ -18,8 +18,8 @@
 //! - Stage C: 256-entry `(1 + w^2)`-weighted `asinh` Lloyd-Max quantization followed by exact post-quantization
 //!   re-calibration of `(const, win_weight, dense_weights)` so runtime quantized inference has zero drift.
 
-use mailmodel::{AssumedAuth, each_message, parse_eml, receiving_hop_reputation};
-use mailmodel::{
+use mail_model::{AssumedAuth, each_message, parse_eml, receiving_hop_reputation};
+use mail_model::{
     GuardMessage, TransportAuth,
     policy::{extract_message_ignoring, visible_body},
     prior::{
@@ -338,7 +338,7 @@ fn sample(source: usize, spam: bool, raw: &[u8], ignored_words: &HashSet<String>
         })
         .collect();
     let domain_key = if !facts.sender.registrable.is_empty()
-        && !mailmodel::links::is_freemail_domain(&facts.sender.registrable)
+        && !mail_model::links::is_freemail_domain(&facts.sender.registrable)
     {
         facts.sender.registrable.as_str()
     } else if !facts.sender.address.is_empty() {
@@ -370,7 +370,7 @@ fn sample(source: usize, spam: bool, raw: &[u8], ignored_words: &HashSet<String>
 }
 
 /// Build collision-free 64-bit `(feature_hash64, slot17, is_bigram)` tuples matching
-/// [`mailmodel::prior::word_slots_ignoring`].
+/// [`mail_model::prior::word_slots_ignoring`].
 fn collect_exact_features(
     subject: &str,
     visible_body: &str,

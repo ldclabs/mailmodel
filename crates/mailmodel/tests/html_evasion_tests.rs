@@ -1,4 +1,4 @@
-use mailmodel::{
+use mail_model::{
     EmptyOracle, GuardMessage, GuardReasonCode, RiskLevel, evaluate,
     html::{HtmlFacts, decode_html_entities, read_html},
     links::{
@@ -196,8 +196,8 @@ fn unquoted_link_with_trailing_slash_keeps_its_visible_label() {
         from: "Billing <billing@compromised-merchant.org>",
         subject: "电子发票核验",
         text: "请点击【https://metamask-sync.pages.dev/login】完成验证",
-        auth: mailmodel::TransportAuth {
-            source: mailmodel::MessageSource::SmtpInbound,
+        auth: mail_model::TransportAuth {
+            source: mail_model::MessageSource::SmtpInbound,
             dmarc_pass: Some(true),
             author_pass: Some(true),
             ..Default::default()
@@ -345,8 +345,8 @@ fn legitimate_colored_cta_buttons_and_fractional_rem_fonts_are_not_flagged_as_hi
             subject: "Verify your account",
             text: "Verify your account at https://app.newstartup.io/verify?t=1",
             raw_html: Some(html),
-            auth: mailmodel::TransportAuth {
-                source: mailmodel::MessageSource::SmtpInbound,
+            auth: mail_model::TransportAuth {
+                source: mail_model::MessageSource::SmtpInbound,
                 dmarc_pass: Some(true),
                 author_pass: Some(true),
                 ..Default::default()
@@ -461,7 +461,7 @@ fn addresses_resolve_as_a_browser_resolves_them() {
     assert_eq!(p_facts.hidden_elements, 2);
     assert!(p_facts.hidden_text_bytes >= 100);
 
-    let cjk = mailmodel::text::analyze_text("代·开·发·票", "加 微 信 领 取", "");
+    let cjk = mail_model::text::analyze_text("代·开·发·票", "加 微 信 领 取", "");
     assert!(cjk.online_tokens.iter().any(|t| t == "代开发"));
     assert!(cjk.online_tokens.iter().any(|t| t == "加微信"));
 }

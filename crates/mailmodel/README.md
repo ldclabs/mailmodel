@@ -1,4 +1,4 @@
-# mailmodel Rust SDK
+# mail_model Rust SDK
 
 Pure-Rust statistical and heuristic email security, anti-phishing, BEC lookalike, single-pass HTML sanitization, and CRDT online spam classification engine.
 
@@ -8,7 +8,7 @@ Requires **Rust 1.88** or later. Zero network calls, zero async/filesystem runti
 
 ```toml
 [dependencies]
-mailmodel = { git = "https://github.com/ldclabs/mailmodel" }
+mail_model = "0.1"
 ```
 
 ### Cargo Features
@@ -21,7 +21,7 @@ To use only structured message inputs without `mail-parser`:
 
 ```toml
 [dependencies]
-mailmodel = { git = "https://github.com/ldclabs/mailmodel", default-features = false }
+mail_model = { version = "0.1", default-features = false }
 ```
 
 ---
@@ -33,7 +33,7 @@ mailmodel = { git = "https://github.com/ldclabs/mailmodel", default-features = f
 By default, omitting `sender_verified` (and `auth`) treats the visible `From:` address as **unproven**, preventing forged headers (`From: security@github.com`) from claiming built-in brand exemptions or domain-self-consistent transactional guardrails. Set `sender_verified: Some(true)` only when your receiving mail server verified aligned DMARC, DKIM, or SPF.
 
 ```rust
-use mailmodel::{GuardReasonCode, MessageInput, OwnedAttachment, RiskLevel, score};
+use mail_model::{GuardReasonCode, MessageInput, OwnedAttachment, RiskLevel, score};
 
 let suspicious = MessageInput {
     subject: "Urgent: verify your account".into(),
@@ -66,7 +66,7 @@ assert!(
 Legitimate verification codes, receipts, and e-invoices from unknown startups pass cleanly when authenticated (`sender_verified: Some(true)`) and domain-self-consistent (every link and `Reply-To` stays on the sender's own registrable domain):
 
 ```rust
-use mailmodel::{MessageInput, RiskLevel, score};
+use mail_model::{MessageInput, RiskLevel, score};
 
 let receipt = MessageInput {
     subject: "Your invoice #1042 is ready".into(),
@@ -91,7 +91,7 @@ assert!(verdict.spam.protected_known_or_transactional);
 `score_eml` parses MIME parts, decodes non-UTF-8 charsets, extracts visible text from HTML parts without leaking CSS-hidden text into statistical scoring, inspects topmost `Authentication-Results` headers (stripping RFC 5322 comments and quoted failure strings), and checks the first external public-IP `Received:` hop for missing `PTR` or bare-IP/single-label `HELO`:
 
 ```rust
-use mailmodel::{AssumedAuth, EmlOptions, score_eml};
+use mail_model::{AssumedAuth, EmlOptions, score_eml};
 
 let opts = EmlOptions {
     // Safe default for live inbound mail without an Authentication-Results header.
@@ -113,7 +113,7 @@ if verdict.spam.flagged {
 To build a reusable [`TrustContext`] from an archive of Sent `.eml` messages once and evaluate thousands of incoming messages in parallel:
 
 ```rust
-use mailmodel::{AssumedAuth, TrustContext, score_eml_with_context};
+use mail_model::{AssumedAuth, TrustContext, score_eml_with_context};
 
 let mut trust = TrustContext::new();
 trust.add_sent_eml(sent_eml_bytes);
@@ -127,7 +127,7 @@ let verdict = score_eml_with_context(raw_eml_bytes, AssumedAuth::None, &trust, N
 Mail clients and high-throughput SMTP milters that already hold decoded message buffers and indexed contact graphs can call `evaluate` directly without allocating owned copies:
 
 ```rust
-use mailmodel::{
+use mail_model::{
     AttachmentMeta, CorrespondentOracle, EmptyOracle, GuardMessage, MessageSource, TransportAuth,
     evaluate,
 };
@@ -166,7 +166,7 @@ Implement [`CorrespondentOracle`] (`is_trusted_contact`, `is_previous_correspond
 `mailmodel` sanitizes untrusted email HTML and extracts visible text, decoded links, form targets, and hidden-element byte counts in a single linear pass (no DOM recursion blowups; `200 KiB` deeply nested HTML runs in ~1.4 ms):
 
 ```rust
-use mailmodel::sanitize_html;
+use mail_model::sanitize_html;
 
 let page = sanitize_html(
     r#"<div onclick="evil()"><span style="display:none">hidden preheader</span><p>Hello <a href="https://example.org">world</a></p><img src="https://tracker.example/open.gif"></div>"#,
@@ -178,14 +178,14 @@ assert_eq!(page.blocked_remote_images, 1);
 assert_eq!(page.facts.visible_text, "Hello world");
 ```
 
-For inline `cid:` raster images, call `mailmodel::html::read_html(raw_html, allow_remote_images_fn, resolve_cid_fn)` directly.
+For inline `cid:` raster images, call `mail_model::html::read_html(raw_html, allow_remote_images_fn, resolve_cid_fn)` directly.
 
 ### 5. Multi-Device CRDT Online Learner & AI Agent Redaction
 
 `MailGuardStateV1` stores salted 64-bit feature counters (`derive_guard_salt`) in a bounded, `Zeroize`-capable structure whose `merge_crdt` operation is **commutative and idempotent** across offline devices:
 
 ```rust
-use mailmodel::{
+use mail_model::{
     FeedbackLabel, MailGuardStateV1, MessageInput, derive_guard_salt, extract_message,
     extract_online_sketch, score_with_state,
 };

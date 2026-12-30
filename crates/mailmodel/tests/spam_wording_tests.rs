@@ -1,6 +1,6 @@
 //! Folding by the table of spam wording.
 
-use mailmodel::{
+use mail_model::{
     CorrespondentOracle, EmptyOracle, FeedbackLabel, GuardMessage, GuardReasonCode,
     MailGuardStateV1, MessageSource, RiskLevel, SpamAssessment, TransportAuth, derive_guard_salt,
     evaluate, extract_message, extract_online_sketch,
@@ -172,7 +172,7 @@ fn an_authenticated_bulk_campaign_is_not_a_receipt() {
         .protected_known_or_transactional
     );
 
-    let inline_cid = [mailmodel::AttachmentMeta {
+    let inline_cid = [mail_model::AttachmentMeta {
         filename: "logo.png",
         content_type: "image/png",
         size: 128,

@@ -1,6 +1,6 @@
 //! Benchmark evaluator and single-message inspector for `mailmodel`.
 
-use mailmodel::{
+use mail_model::{
     AssumedAuth, SampleLabel, SampleVerdict, TrustContext, changes, each_message,
     score_eml_with_context,
 };

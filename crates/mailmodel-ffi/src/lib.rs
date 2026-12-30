@@ -6,7 +6,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use mailmodel::{
+use mail_model::{
     AssumedAuth, EmlOptions, FeedbackLabel, MailGuardStateV1, MessageInput, TrustContext,
     derive_guard_salt, extract_message, extract_online_sketch, parse_eml, sanitize_html, score,
     score_eml, score_eml_with_context, score_with_state,
@@ -103,7 +103,7 @@ struct OnlineMergeReq {
 /// Return the packed engine revision (`(VERDICT_VERSION << 16) | ENGINE_REV`).
 #[unsafe(no_mangle)]
 pub extern "C" fn mailmodel_engine_version() -> u32 {
-    (u32::from(mailmodel::VERDICT_VERSION) << 16) | u32::from(mailmodel::ENGINE_REV)
+    (u32::from(mail_model::VERDICT_VERSION) << 16) | u32::from(mail_model::ENGINE_REV)
 }
 
 /// Allocate `len` bytes in linear/native memory for passing input payloads from WASM hosts.

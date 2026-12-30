@@ -92,11 +92,11 @@ learner.feedback("msg-1", "spam", {"from": "promo@seo-rank.biz", "text": "Buy gu
 
 ```toml
 [dependencies]
-mailmodel = { git = "https://github.com/ldclabs/mailmodel" }
+mail_model = "0.1"
 ```
 
 ```rust
-use mailmodel::{EmlOptions, MessageInput, score, score_eml};
+use mail_model::{EmlOptions, MessageInput, score, score_eml};
 
 let verdict = score(&MessageInput {
     subject: "Your invoice #1042".into(),

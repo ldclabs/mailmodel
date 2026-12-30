@@ -3,7 +3,7 @@
 
 #![cfg(feature = "eml")]
 
-use mailmodel::{
+use mail_model::{
     AssumedAuth, GuardReasonCode, MessageInput, RiskLevel, SampleLabel, SampleVerdict,
     TrustContext, changes, each_message, extract_transport_auth, score, score_eml_with_context,
 };

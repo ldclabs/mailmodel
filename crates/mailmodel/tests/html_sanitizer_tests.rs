@@ -1,6 +1,6 @@
 //! What the sanitizer keeps, removes and repairs.
 
-use mailmodel::html::{MailHtml, read_html};
+use mail_model::html::{MailHtml, read_html};
 
 fn sanitize(html: &str, allow_remote_images: bool) -> MailHtml {
     read_html(html, || allow_remote_images, |_| None)

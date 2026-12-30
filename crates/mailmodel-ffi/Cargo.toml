@@ -13,6 +13,6 @@ name = "mailmodel"
 crate-type = ["cdylib"]
 
 [dependencies]
-mailmodel = { path = "../mailmodel", features = ["eml"] }
+mail_model = { path = "../mailmodel", features = ["eml"] }
 serde.workspace = true
 serde_json.workspace = true

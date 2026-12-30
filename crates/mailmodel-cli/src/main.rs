@@ -30,7 +30,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!(
                 "mailmodel {} (engine_rev {})",
                 env!("CARGO_PKG_VERSION"),
-                mailmodel::ENGINE_REV
+                mail_model::ENGINE_REV
             );
             Ok(())
         }
@@ -50,6 +50,6 @@ USAGE:
   mailmodel eval  [--ham <path>...] [--spam <path>...] [--phish <path>...] [--sent <path>...] [--auth pass|none|fail] [--out <verdicts.jsonl>] [--baseline <old.jsonl>]
   mailmodel train --ham <path>... --spam <path>... [--weight <f32>] [--ignore <w1,w2>] [--out crates/mailmodel/src/spam_words.bin]",
         env!("CARGO_PKG_VERSION"),
-        mailmodel::ENGINE_REV
+        mail_model::ENGINE_REV
     );
 }

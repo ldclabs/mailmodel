@@ -1,4 +1,4 @@
-use mailmodel::{
+use mail_model::{
     EmptyOracle, FeedbackLabel, GuardMessage, MailGuardStateV1, derive_guard_salt, evaluate,
     extract_message, extract_online_sketch,
 };
@@ -159,7 +159,7 @@ fn merging_an_old_replica_does_not_replay_votes_outside_the_ring() {
     let salt = [4; 16];
     let mut state = MailGuardStateV1::default();
     let sketch =
-        mailmodel::build_sketch_features(&salt, "sales@vendor.org", "vendor.org", &[], &[]);
+        mail_model::build_sketch_features(&salt, "sales@vendor.org", "vendor.org", &[], &[]);
     state.apply_feedback(&salt, "first", 1, Some(FeedbackLabel::Spam), &sketch);
     let old = state.clone();
     for i in 0..256 {
@@ -190,7 +190,7 @@ fn offline_low_seq_votes_and_explicit_overrides_survive_high_volume_screener_mer
     let salt = derive_guard_salt(b"offline-branch-floor-regression");
     let mut base = MailGuardStateV1::default();
     let base_sketch =
-        mailmodel::build_sketch_features(&salt, "init@base.org", "base.org", &[], &[]);
+        mail_model::build_sketch_features(&salt, "init@base.org", "base.org", &[], &[]);
     for i in 0..10 {
         base.apply_feedback(
             &salt,
@@ -207,7 +207,7 @@ fn offline_low_seq_votes_and_explicit_overrides_survive_high_volume_screener_mer
 
     // Device A processes 270 Screener `allow` decisions (`seq 11..=280`), overflowing the 256-entry ring.
     let screener_sketch =
-        mailmodel::build_sketch_features(&salt, "news@list.org", "list.org", &[], &[]);
+        mail_model::build_sketch_features(&salt, "news@list.org", "list.org", &[], &[]);
     for i in 0..270 {
         dev_a.apply_feedback(
             &salt,
@@ -220,9 +220,9 @@ fn offline_low_seq_votes_and_explicit_overrides_survive_high_volume_screener_mer
 
     // Offline Device B records 2 explicit Spam votes and 2 explicit NotSpam overrides (`seq 11..=14`).
     let spam_sketch =
-        mailmodel::build_sketch_features(&salt, "bad@spammer.biz", "spammer.biz", &[], &[]);
+        mail_model::build_sketch_features(&salt, "bad@spammer.biz", "spammer.biz", &[], &[]);
     let vip_sketch =
-        mailmodel::build_sketch_features(&salt, "vip@partner.org", "partner.org", &[], &[]);
+        mail_model::build_sketch_features(&salt, "vip@partner.org", "partner.org", &[], &[]);
     for i in 0..2 {
         dev_b.apply_feedback(
             &salt,
@@ -283,7 +283,7 @@ fn authenticated_receipt_is_not_folded_for_shared_words_alone() {
     state.apply_feedback(&salt, "first", 1, Some(FeedbackLabel::Spam), &sketch);
     let receipt = GuardMessage {
         from: "billing@merchant.org",
-        auth: mailmodel::TransportAuth {
+        auth: mail_model::TransportAuth {
             author_pass: Some(true),
             dmarc_pass: Some(true),
             ..Default::default()

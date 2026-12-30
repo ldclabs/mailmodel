@@ -24,7 +24,7 @@ check-consistency:
 
 test: build
 	@$(PYTHON) scripts/check_consistency.py
-	@cargo check -p mailmodel --no-default-features
+	@cargo check -p mail_model --no-default-features
 	@cargo test --workspace --all-features
 	@pnpm -r test
 	@$(PYTHON) -m unittest discover -s python/mailmodel/tests -v

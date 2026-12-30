@@ -4,7 +4,7 @@
 
 ## Architecture & Repository Layout
 
-- `crates/mailmodel`: Core Rust library (`mailmodel`), containing:
+- `crates/mailmodel`: Core Rust library (`mail_model`), containing:
   - `prior.rs` + `spam_words.bin` (~258.2 KiB `DMG3` two-head quantized model: `98,304` unigram slots + `32,768` residual bigram slots + `2 × 24` collision-free document-level dense weights + 24-word sliding-window burst pooling + dual 256-entry `f32` codebooks).
   - `rules.rs`, `links.rs`, `skeleton.rs`, `text.rs`, `identity.rs`: Deterministic anti-phishing, UTS #39 confusable domain skeleton, rewritten tracking-URL unwrapping, password-locked archive and QR-code 2FA lure checks, and multilingual evasion normalization.
   - `html.rs`: Single-pass HTML5 sanitizer and visible-text / hidden-element extractor.
@@ -30,7 +30,7 @@ Run `make lint && make test` from the repository root:
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets --all-features -- -D warnings`
-- `cargo check -p mailmodel --no-default-features`
+- `cargo check -p mail_model --no-default-features`
 - `cargo test --workspace --all-features`
 - `pnpm -r build && pnpm -r test`
 - `python3 -m unittest discover -s python/mailmodel/tests -v`
