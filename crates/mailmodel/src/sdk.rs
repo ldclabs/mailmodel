@@ -2,16 +2,25 @@
 
 use crate::html::{MailHtml, read_html};
 use crate::identity::person_key;
-use crate::links::{is_freemail_domain, parse_sender, registrable_domain};
+use crate::links::{
+    clean_host, is_bare_public_suffix, is_freemail_domain, parse_sender, registrable_domain,
+};
 use crate::online::MailGuardStateV1;
 use crate::policy::evaluate;
-use crate::skeleton::DomainLook;
+use crate::skeleton::{
+    DomainLook, has_bait_affix, is_misspelled, primary_domain_label, visit_bait_bases,
+    visual_skeleton,
+};
 use crate::types::{
     AttachmentMeta, CategoryAssessment, CorrespondentOracle, GuardMessage, GuardVerdict,
     TransportAuth,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// Owned attachment metadata for JSON / multi-language SDK inputs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,15 +209,86 @@ impl MessageInput {
     }
 }
 
-/// Ready-to-use [`CorrespondentOracle`] populated from trusted sender lists and prior sent mail.
 #[derive(Clone, Debug, Default)]
+struct LookalikeIndex {
+    looks: Vec<DomainLook>,
+    skeleton_index: HashMap<String, Vec<usize>>,
+    label_index: HashMap<String, Vec<usize>>,
+    prefix_buckets: HashMap<(usize, [u8; 2]), Vec<usize>>,
+    suffix_buckets: HashMap<(usize, [u8; 2]), Vec<usize>>,
+}
+
+impl LookalikeIndex {
+    fn build(domains: &[String]) -> Self {
+        let mut idx_map = Self {
+            looks: Vec::with_capacity(domains.len()),
+            skeleton_index: HashMap::with_capacity(domains.len()),
+            label_index: HashMap::with_capacity(domains.len()),
+            prefix_buckets: HashMap::with_capacity(domains.len()),
+            suffix_buckets: HashMap::with_capacity(domains.len()),
+        };
+        for (idx, reg) in domains.iter().enumerate() {
+            let look = DomainLook::new(reg);
+            let name = look.name().to_owned();
+            if look.skeleton().len() >= 4 {
+                idx_map
+                    .skeleton_index
+                    .entry(look.skeleton().to_owned())
+                    .or_default()
+                    .push(idx);
+            }
+            if name.len() >= 4 {
+                idx_map
+                    .label_index
+                    .entry(name.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            let nb = name.as_bytes();
+            if nb.len() >= 5 {
+                idx_map
+                    .prefix_buckets
+                    .entry((nb.len(), [nb[0], nb[1]]))
+                    .or_default()
+                    .push(idx);
+                idx_map
+                    .suffix_buckets
+                    .entry((nb.len(), [nb[nb.len() - 2], nb[nb.len() - 1]]))
+                    .or_default()
+                    .push(idx);
+            }
+            idx_map.looks.push(look);
+        }
+        idx_map
+    }
+}
+
+/// Ready-to-use [`CorrespondentOracle`] populated from trusted sender lists and prior sent mail.
+#[derive(Debug, Default)]
 pub struct TrustContext {
-    trusted_addresses: BTreeSet<String>,
-    trusted_domains: BTreeSet<String>,
-    correspondent_addresses: BTreeSet<String>,
-    correspondent_domains: BTreeSet<String>,
-    domain_looks: Vec<(String, DomainLook)>,
-    people: BTreeMap<String, Vec<String>>,
+    trusted_addresses: HashSet<String>,
+    trusted_domains: HashSet<String>,
+    correspondent_addresses: HashSet<String>,
+    correspondent_domains: HashSet<String>,
+    correspondent_domain_list: Vec<String>,
+    lookups: AtomicUsize,
+    lookalike_index: OnceLock<LookalikeIndex>,
+    people: HashMap<String, Vec<String>>,
+}
+
+impl Clone for TrustContext {
+    fn clone(&self) -> Self {
+        Self {
+            trusted_addresses: self.trusted_addresses.clone(),
+            trusted_domains: self.trusted_domains.clone(),
+            correspondent_addresses: self.correspondent_addresses.clone(),
+            correspondent_domains: self.correspondent_domains.clone(),
+            correspondent_domain_list: self.correspondent_domain_list.clone(),
+            lookups: AtomicUsize::new(0),
+            lookalike_index: OnceLock::new(),
+            people: self.people.clone(),
+        }
+    }
 }
 
 impl TrustContext {
@@ -219,7 +299,16 @@ impl TrustContext {
 
     /// Prepare the address and domain indices once for a batch of messages.
     pub fn from_lists(trusted: &[String], known: &[String]) -> Self {
-        let mut ctx = Self::new();
+        let mut ctx = Self {
+            trusted_addresses: HashSet::with_capacity(trusted.len()),
+            trusted_domains: HashSet::new(),
+            correspondent_addresses: HashSet::with_capacity(known.len()),
+            correspondent_domains: HashSet::with_capacity(trusted.len() + known.len()),
+            correspondent_domain_list: Vec::with_capacity(trusted.len() + known.len()),
+            lookups: AtomicUsize::new(0),
+            lookalike_index: OnceLock::new(),
+            people: HashMap::new(),
+        };
         for entry in trusted {
             ctx.add_trusted_sender(entry);
         }
@@ -232,6 +321,11 @@ impl TrustContext {
     /// Score with the pre-built contact lists, ignoring per-message lists.
     pub fn score(&self, input: &MessageInput) -> GuardVerdict {
         input.with_guard_message(|msg| evaluate(msg, self, None, None))
+    }
+
+    /// Classify into one of the 6 Gmail-style inbox categories using the pre-built contact lists.
+    pub fn classify_category(&self, input: &MessageInput) -> CategoryAssessment {
+        input.with_guard_message(|msg| crate::category::classify(msg, self))
     }
 
     /// Add a trusted sender (`"alice@partner.org"` or non-freemail domain `"partner.org"`).
@@ -252,9 +346,14 @@ impl TrustContext {
                 self.insert_correspondent_domain(parsed.registrable);
             }
         } else {
-            let dom = trimmed.trim_start_matches('.').to_ascii_lowercase();
+            let Some(dom) = clean_host(trimmed.trim_start_matches('.')) else {
+                return;
+            };
             let reg = registrable_domain(&dom);
-            if !dom.is_empty() && !reg.is_empty() && !is_freemail_domain(&reg) {
+            if !is_bare_public_suffix(&dom)
+                && !is_bare_public_suffix(&reg)
+                && !is_freemail_domain(&reg)
+            {
                 self.trusted_domains.insert(dom);
                 self.insert_correspondent_domain(reg);
             }
@@ -263,7 +362,22 @@ impl TrustContext {
 
     /// Add a previous correspondent (`"Bob Lin <bob@acme.example>"` or `"bob@acme.example"`).
     pub fn add_correspondent(&mut self, raw: &str) {
-        let parsed = parse_sender(raw);
+        let trimmed = raw.trim();
+        // Fast path for bare `user@domain` entries (no display name, no angle brackets).
+        if !trimmed.contains('<') && !trimmed.contains(char::is_whitespace) {
+            if let Some(addr) = crate::links::normalize_email_address(trimmed) {
+                let reg = addr
+                    .rsplit_once('@')
+                    .map(|(_, d)| crate::links::registrable_domain_lower(d).into_owned())
+                    .unwrap_or_default();
+                self.correspondent_addresses.insert(addr);
+                if !reg.is_empty() {
+                    self.insert_correspondent_domain(reg);
+                }
+            }
+            return;
+        }
+        let parsed = parse_sender(trimmed);
         if !parsed.address.is_empty() {
             if let Some(key) = person_key(&parsed.display_name) {
                 self.insert_person(key, parsed.address.clone());
@@ -286,8 +400,8 @@ impl TrustContext {
         if !is_freemail_domain(&registrable)
             && self.correspondent_domains.insert(registrable.clone())
         {
-            let look = DomainLook::new(&registrable);
-            self.domain_looks.push((registrable, look));
+            self.correspondent_domain_list.push(registrable);
+            self.lookalike_index = OnceLock::new();
         }
     }
 
@@ -315,18 +429,90 @@ impl CorrespondentOracle for TrustContext {
 
     fn find_lookalike_correspondent_domain(&self, sender_reg_domain: &str) -> Option<String> {
         if sender_reg_domain.is_empty()
+            || self.correspondent_domain_list.is_empty()
             || self.correspondent_domains.contains(sender_reg_domain)
             || is_freemail_domain(sender_reg_domain)
         {
             return None;
         }
         let sender_look = DomainLook::new(sender_reg_domain);
-        for (known_dom, known_look) in &self.domain_looks {
-            if sender_look.imitates(known_look) {
-                return Some(known_dom.clone());
+        if sender_look.is_genuine() {
+            return None;
+        }
+        let name = sender_look.name();
+        let skel = sender_look.skeleton();
+
+        // Single-shot callers (e.g. stateless `score()` with a contact list) avoid allocating the
+        // O(1) index; reused contexts (`Scorer`, batch `TrustContext`) build it lazily on call #2.
+        let use_index = self.lookalike_index.get().is_some()
+            || (self.correspondent_domain_list.len() >= 16
+                && self.lookups.fetch_add(1, Ordering::Relaxed) >= 1);
+        if !use_index {
+            let nb = name.as_bytes();
+            for known_dom in &self.correspondent_domain_list {
+                let real = primary_domain_label(known_dom);
+                if real.len() < 4 || name == real {
+                    continue;
+                }
+                if (nb.len() >= 4
+                    && real.len() >= 5
+                    && nb.len().abs_diff(real.len()) <= 1
+                    && is_misspelled(nb, real.as_bytes()))
+                    || has_bait_affix(name, real)
+                    || (skel.len() >= 4
+                        && (real.len() >= skel.len() || !real.is_ascii() || real.contains("xn--"))
+                        && visual_skeleton(real) == skel)
+                {
+                    return Some(known_dom.clone());
+                }
+            }
+            return None;
+        }
+
+        let index = self
+            .lookalike_index
+            .get_or_init(|| LookalikeIndex::build(&self.correspondent_domain_list));
+        let mut best: Option<usize> = None;
+        let mut consider = |idx: usize| {
+            if best.is_some_and(|b| idx >= b) {
+                return;
+            }
+            if sender_look.imitates(&index.looks[idx]) {
+                best = Some(idx);
+            }
+        };
+        if skel.len() >= 4
+            && let Some(bucket) = index.skeleton_index.get(skel)
+        {
+            for &idx in bucket {
+                consider(idx);
             }
         }
-        None
+        visit_bait_bases(name, |base| {
+            if let Some(bucket) = index.label_index.get(base) {
+                for &idx in bucket {
+                    consider(idx);
+                }
+            }
+        });
+        let nb = name.as_bytes();
+        if nb.len() >= 4 {
+            let p2 = [nb[0], nb[1]];
+            let s2 = [nb[nb.len() - 2], nb[nb.len() - 1]];
+            for target_len in nb.len().saturating_sub(1).max(5)..=nb.len() + 1 {
+                if let Some(bucket) = index.prefix_buckets.get(&(target_len, p2)) {
+                    for &idx in bucket {
+                        consider(idx);
+                    }
+                }
+                if let Some(bucket) = index.suffix_buckets.get(&(target_len, s2)) {
+                    for &idx in bucket {
+                        consider(idx);
+                    }
+                }
+            }
+        }
+        best.map(|idx| self.correspondent_domain_list[idx].clone())
     }
 
     fn addresses_of_person(&self, key: &str) -> Vec<String> {

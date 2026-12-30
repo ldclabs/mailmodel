@@ -9,8 +9,8 @@ use crate::links::{
 };
 use crate::online::{MailGuardStateV1, OwnerScore, SketchFeatures, build_sketch_features};
 use crate::prior::{
-    extend_display_name_slots_ignoring, fold_margin, reads_like_self_consistent_spam,
-    spam_scores_full,
+    extend_metadata_slots_ignoring, extract_url_path_words, fold_margin,
+    reads_like_self_consistent_spam, sender_local_role, spam_scores_full,
 };
 use crate::rules::{LinkSummary, evaluate_phishing_rules, summarize_links};
 use crate::skeleton::{is_bait_domain, primary_domain_label};
@@ -129,7 +129,18 @@ fn extract(
         text.disguised_word = disguised_word(&sender_name);
     }
     let name_words = extract_display_name_words(&sender.display_name);
-    extend_display_name_slots_ignoring(&mut text.word_slots, &name_words, ignore);
+    let url_path_words = extract_url_path_words(
+        html.iter()
+            .flat_map(|h| h.anchors.iter().map(|a| a.href.as_str()))
+            .chain(text.text_urls.iter().map(String::as_str)),
+    );
+    extend_metadata_slots_ignoring(
+        &mut text.word_slots,
+        &name_words,
+        sender_local_role(&sender.local),
+        &url_path_words,
+        ignore,
+    );
 
     let links = summarize_links(
         &sender,
@@ -150,7 +161,7 @@ fn extract(
         );
         *out = category::combine(msg, base, &slots);
     }
-    let dense_mask = compute_dense_mask(msg, &sender, html.as_ref(), &links, &text, &visible_body);
+    let dense_mask = compute_dense_mask(msg, &sender, html.as_ref(), &links, &text);
 
     ExtractedMessage {
         sender,
@@ -168,7 +179,6 @@ fn compute_dense_mask(
     html: Option<&HtmlFacts>,
     links: &LinkSummary,
     text: &TextFacts,
-    visible_body: &str,
 ) -> u32 {
     let mut mask = 0u32;
     let freemail = !sender.registrable.is_empty() && is_freemail_domain(&sender.registrable);
@@ -275,7 +285,7 @@ fn compute_dense_mask(
     if freemail && (msg.has_list_headers || links.links_outside_sender >= 2) {
         mask |= DENSE_FREEMAIL_BULK_OR_MULTI_EXT;
     }
-    if !msg.has_list_headers && has_unsubscribe_prose(visible_body) {
+    if !msg.has_list_headers && text.has_unsubscribe_prose {
         mask |= DENSE_UNSUB_PROSE_NO_HEADER;
     }
     if msg.has_thread_headers || msg.subject.trim_start().starts_with('[') {
@@ -313,6 +323,9 @@ fn has_affiliate_query_url(html: Option<&HtmlFacts>, text: &TextFacts) -> bool {
         .chain(text.text_urls.iter().map(String::as_str))
         .take(40);
     urls.any(|u| {
+        if !u.contains('?') && !u.contains("hoplink") && !u.contains("HOPLINK") {
+            return false;
+        }
         let lower = u.to_ascii_lowercase();
         lower.contains("clickid=")
             || lower.contains("subid=")
@@ -321,15 +334,6 @@ fn has_affiliate_query_url(html: Option<&HtmlFacts>, text: &TextFacts) -> bool {
             || lower.contains("offer_id=")
             || lower.contains("hoplink")
     })
-}
-
-fn has_unsubscribe_prose(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    lower.contains("unsubscribe")
-        || lower.contains("opt-out")
-        || lower.contains("opt out")
-        || lower.contains("退订")
-        || lower.contains("取消订阅")
 }
 
 fn has_promo_subject_symbols(subject: &str) -> bool {

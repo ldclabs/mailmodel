@@ -41,6 +41,8 @@ export type GuardReasonCode =
   | "link_carries_reader_address"
   | "reply_to_unrelated_freemail"
   | "html_password_form"
+  | "qr_code_auth_lure"
+  | "envelope_from_mismatch"
   | "html_external_form"
   | "html_meta_refresh"
   | "html_hidden_deception"

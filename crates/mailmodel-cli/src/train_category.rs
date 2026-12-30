@@ -5,6 +5,9 @@
 //! quantizes onto a 16-level unit codebook with per-class dynamic scales, and writes the
 //! deterministic `49,272`-byte `crates/mailmodel/src/category_words.bin` table.
 
+use crate::train_common::{
+    AdaWeight, normalize_subject_digits, parse_ignored_words, read_parallel, shuffle,
+};
 use mail_model::{
     AssumedAuth, MailCategory, TrustContext,
     category::{
@@ -18,18 +21,17 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     path::PathBuf,
-    sync::Mutex,
 };
 
 const PASSES: usize = 10;
 const POST_QUANT_PASSES: usize = 3;
 const LEARNING_RATE: f32 = 0.12;
 const BIAS_LR: f32 = 0.05;
-const L2_DECAY: f32 = 1.5e-4;
+const L2_DECAY: f32 = 8.0e-4;
 const MIN_SLOT_DOCS: u32 = 3;
 const MIN_ABS_WEIGHT: f32 = 0.04;
 const LARGE_SOURCE: f32 = 800.0;
-const READERS: usize = 5;
+const WEIGHT_NEW: AdaWeight = AdaWeight::new(1e-5);
 
 const UNIT_CODEBOOK: [f32; CAT_CODEBOOK_LEN] = [
     0.0, -1.00, -0.72, -0.50, -0.34, -0.22, -0.13, -0.06, 0.06, 0.13, 0.22, 0.34, 0.50, 0.72, 0.86,
@@ -55,24 +57,6 @@ struct CatSample {
     slots: Vec<u16>,
     subject_norm: String,
     weight: f32,
-}
-
-#[derive(Clone, Copy)]
-struct AdaWeight {
-    value: f32,
-    squares: f32,
-}
-
-impl AdaWeight {
-    const NEW: Self = Self {
-        value: 0.0,
-        squares: 1e-5,
-    };
-
-    fn learn(&mut self, grad: f32, lr: f32) {
-        self.squares += grad * grad;
-        self.value -= lr / self.squares.sqrt() * grad;
-    }
 }
 
 pub fn run_train_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -123,19 +107,7 @@ pub fn run_train_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
                 let last = sources.last_mut().ok_or("--weight follows a source")?;
                 last.weight = val.parse()?;
             }
-            "--ignore" => {
-                for word in val.split(',') {
-                    let clean = word.trim().to_lowercase();
-                    if !clean.is_empty() {
-                        ignored_words.insert(clean.clone());
-                        for part in clean.split('.') {
-                            if !part.is_empty() {
-                                ignored_words.insert(part.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
+            "--ignore" => parse_ignored_words(&val, &mut ignored_words),
             "--out" => out = Some(PathBuf::from(val)),
             _ => return Err(format!("unknown train-category option {opt}").into()),
         }
@@ -206,9 +178,23 @@ fn calibrate(samples: &[CatSample], active: [bool; CAT_COUNT], sources: usize) -
             counts[best] += 1;
             for (i, loss) in losses[best].iter_mut().enumerate() {
                 let t = mail_model::category::temperature(i as u32);
-                let sum: f64 = z.iter().map(|v| f64::from((*v - z[best]) / t).exp()).sum();
-                *loss += f64::from(sample.weight)
-                    * (sum.ln() + f64::from((z[best] - z[sample.cat]) / t));
+                let exps: [f64; CAT_COUNT] =
+                    std::array::from_fn(|c| f64::from((z[c] - z[best]) / t).exp());
+                let log_sum = exps.iter().sum::<f64>().ln();
+                // Mild OOD label smoothing (`eps = 0.12`) reflects real-world domain shift beyond
+                // the small public training folds so exported confidence avoids overconfident spikes.
+                const SMOOTH: f64 = 0.22;
+                let mut nll = 0.0f64;
+                for c in 0..CAT_COUNT {
+                    let target = if c == sample.cat {
+                        1.0 - SMOOTH
+                    } else {
+                        SMOOTH / (CAT_COUNT as f64 - 1.0)
+                    };
+                    let log_p = f64::from((z[c] - z[best]) / t) - log_sum;
+                    nll -= target * log_p;
+                }
+                *loss += f64::from(sample.weight) * nll;
             }
         }
     }
@@ -238,8 +224,8 @@ fn fit(
     let eligible: Vec<bool> = slot_docs.iter().map(|&n| n >= MIN_SLOT_DOCS).collect();
     let eligible_count = eligible.iter().filter(|&&e| e).count();
 
-    let mut weights = vec![[AdaWeight::NEW; CAT_COUNT]; CAT_SLOTS];
-    let mut bias = [AdaWeight::NEW; CAT_COUNT];
+    let mut weights = vec![[WEIGHT_NEW; CAT_COUNT]; CAT_SLOTS];
+    let mut bias = [WEIGHT_NEW; CAT_COUNT];
     let mut rng = 0x243f_6a88_85a3_08d3u64;
 
     for _ in 0..PASSES {
@@ -270,12 +256,12 @@ fn fit(
                 }
                 let target = if c == sample.cat { 1.0 } else { 0.0 };
                 let err = (probs[c] - target) * sample.weight;
-                bias[c].learn(err + L2_DECAY * bias[c].value, BIAS_LR);
+                bias[c].learn_with_lr(err + L2_DECAY * bias[c].value, BIAS_LR);
                 for &s in &sample.slots {
                     let si = usize::from(s);
                     if eligible[si] {
                         let w = &mut weights[si][c];
-                        w.learn(err * factor + L2_DECAY * w.value, LEARNING_RATE);
+                        w.learn_with_lr(err * factor + L2_DECAY * w.value, LEARNING_RATE);
                     }
                 }
             }
@@ -299,7 +285,7 @@ fn fit(
             if !class_active[c] {
                 continue;
             }
-            let v = (weights[si][c].value - mean) * 0.42;
+            let v = (weights[si][c].value - mean) * 0.36;
             if v.abs() >= MIN_ABS_WEIGHT {
                 raw[si][c] = v;
                 if v.abs() > max_abs[c] {
@@ -312,7 +298,7 @@ fn fit(
     let mut class_scale = [1.0f32; CAT_COUNT];
     for c in 0..CAT_COUNT {
         class_scale[c] = if class_active[c] {
-            max_abs[c].clamp(0.20, 1.8)
+            max_abs[c].clamp(0.20, 1.45)
         } else {
             1.0
         };
@@ -346,6 +332,12 @@ fn fit(
         })
         .collect();
 
+    // Reset AdaGrad accumulators before post-quantization bias calibration so `bias` can actually
+    // adapt to the frozen 4-bit table instead of stalling behind 10 pre-quantization passes.
+    for b in &mut bias {
+        b.squares = 1e-5;
+    }
+
     for _ in 0..POST_QUANT_PASSES {
         shuffle(&mut order, &mut rng);
         for &idx in &order {
@@ -365,7 +357,7 @@ fn fit(
                 }
                 let target = if c == sample.cat { 1.0 } else { 0.0 };
                 let err = (probs[c] - target) * sample.weight;
-                bias[c].learn(err + L2_DECAY * bias[c].value, BIAS_LR * 0.5);
+                bias[c].learn_with_lr(err + L2_DECAY * bias[c].value, BIAS_LR);
             }
         }
     }
@@ -378,7 +370,7 @@ fn fit(
     let mut final_bias = [0.0f32; CAT_COUNT];
     for c in 0..CAT_COUNT {
         if class_active[c] {
-            final_bias[c] = (bias[c].value - bias_mean).clamp(-0.65, 0.65);
+            final_bias[c] = (bias[c].value - bias_mean).clamp(-0.18, 0.18);
         }
     }
 
@@ -409,38 +401,11 @@ fn read_samples(
     sources: &[CatSource],
     ignored_words: &HashSet<String>,
 ) -> Result<Vec<CatSample>, Box<dyn Error>> {
-    let next = Mutex::new(sources.iter().enumerate());
-    let found: Vec<Result<Vec<CatSample>, String>> =
-        sources.iter().map(|_| Ok(Vec::new())).collect();
-    let found = Mutex::new(found);
-    std::thread::scope(|scope| {
-        for _ in 0..READERS {
-            scope.spawn(|| {
-                loop {
-                    let Some((index, source)) = next.lock().unwrap().next() else {
-                        return;
-                    };
-                    let mut out = Vec::new();
-                    let done = each_message(&source.path, &mut |_, raw| {
-                        if let Some(s) = build_cat_sample(index, &source.mode, raw, ignored_words) {
-                            out.push(s);
-                        }
-                    });
-                    found.lock().unwrap()[index] = done
-                        .map(|()| out)
-                        .map_err(|e| format!("{}: {e}", source.path.display()));
-                }
-            });
-        }
-    });
-
-    let mut all = Vec::new();
-    for (res, src) in found.into_inner()?.into_iter().zip(sources) {
-        let vec = res?;
-        println!("{}: {}", src.path.display(), vec.len());
-        all.extend(vec);
-    }
-    Ok(all)
+    read_parallel(
+        sources,
+        |s| s.path.as_path(),
+        |index, source, raw| build_cat_sample(index, &source.mode, raw, ignored_words),
+    )
 }
 
 fn build_cat_sample(
@@ -482,17 +447,7 @@ fn build_cat_sample(
     });
     let mut slots = category_word_slots(&mail.subject, &vis, &facts.sender.local, ignore_fn);
     slots.shrink_to_fit();
-    let subject_norm: String = mail
-        .subject
-        .chars()
-        .map(|c| {
-            if c.is_numeric() {
-                '0'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect();
+    let subject_norm = normalize_subject_digits(&mail.subject);
 
     Some(CatSample {
         source,
@@ -578,15 +533,6 @@ fn nearest_unit_code(scaled_val: f32) -> u8 {
         }
     }
     best_q
-}
-
-fn shuffle(order: &mut [usize], random: &mut u64) {
-    for i in (1..order.len()).rev() {
-        *random ^= *random << 13;
-        *random ^= *random >> 7;
-        *random ^= *random << 17;
-        order.swap(i, (*random % (i as u64 + 1)) as usize);
-    }
 }
 
 /// Evaluate 6-way category accuracy, macro-F1, and 6x6 confusion matrix on labeled directories

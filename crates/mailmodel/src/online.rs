@@ -16,7 +16,6 @@ use zeroize::Zeroize;
 // decimal strings in human-readable snapshots and still read numeric v1 data.
 // Non-human-readable formats retain their native integer representation.
 mod wire {
-    use serde::ser::SerializeSeq;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Clone, Copy)]
@@ -87,11 +86,7 @@ mod wire {
     pub mod archive {
         use super::*;
         pub fn serialize<S: Serializer>(v: &[(bool, u32, u64)], s: S) -> Result<S::Ok, S::Error> {
-            let mut seq = s.serialize_seq(Some(v.len()))?;
-            for &(e, n, k) in v {
-                seq.serialize_element(&(e, n, Id(k)))?;
-            }
-            seq.end()
+            s.collect_seq(v.iter().map(|&(e, n, k)| (e, n, Id(k))))
         }
         pub fn deserialize<'de, D: Deserializer<'de>>(
             d: D,
@@ -366,8 +361,23 @@ impl MailGuardStateV1 {
         {
             return Err("mailmodel state exceeds the configured bounds");
         }
-        if !self.features.windows(2).all(|p| p[0].key < p[1].key) {
+        if !self.features.windows(2).all(|p| p[0].key < p[1].key)
+            || self
+                .legacy
+                .as_ref()
+                .is_some_and(|c| !c.features.windows(2).all(|p| p[0].key < p[1].key))
+        {
             return Err("invalid feature ordering");
+        }
+        let mut seen_aliases = std::collections::BTreeSet::new();
+        for alias in &self.alias_profiles {
+            if !seen_aliases.insert(alias.alias_tag) {
+                return Err("duplicate alias profile");
+            }
+            let mut seen_doms = std::collections::BTreeSet::new();
+            if alias.domains.iter().any(|&(d, _)| !seen_doms.insert(d)) {
+                return Err("duplicate alias domain");
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         for r in self.recent_feedback.iter().chain(&self.history) {
@@ -735,19 +745,45 @@ impl MailGuardStateV1 {
             spam = base.spam;
             features.extend_from_slice(&base.features);
         }
-        for (rank, vote) in votes.iter_mut().enumerate() {
+        let (mut explicit_spam_rank, mut explicit_ham_rank, mut passive_rank) =
+            (0usize, 0usize, 0usize);
+        for vote in &mut votes {
             let Some(label) = vote.label else { continue };
             let is_spam = label == FeedbackLabel::Spam;
             let total = if is_spam { &mut spam } else { &mut ham };
             *total = total.saturating_add(1);
             let Some(keys) = &mut vote.keys else { continue };
-            // Sender and sender domain precede links and tokens. The total
-            // number of retained keys never exceeds 3,152 for new snapshots.
-            let cap = match rank {
-                0..8 => 58,
-                8..40 => 9,
-                40..256 => 4,
-                _ => 2,
+            // Retain content tokens evenly across spam and ham explicit votes so a burst of
+            // votes in one class never wipes out the opposing class's vocabulary. Because each
+            // bucket rank only increases under set union, truncation remains monotone and CRDT-safe.
+            let cap = match label {
+                FeedbackLabel::Spam => {
+                    let r = explicit_spam_rank;
+                    explicit_spam_rank += 1;
+                    match r {
+                        0..32 => 36,
+                        32..128 => 8,
+                        _ => 2,
+                    }
+                }
+                FeedbackLabel::NotSpam => {
+                    let r = explicit_ham_rank;
+                    explicit_ham_rank += 1;
+                    match r {
+                        0..32 => 36,
+                        32..128 => 8,
+                        _ => 2,
+                    }
+                }
+                FeedbackLabel::Allowed => {
+                    let r = passive_rank;
+                    passive_rank += 1;
+                    match r {
+                        0..16 => 16,
+                        16..64 => 4,
+                        _ => 2,
+                    }
+                }
             };
             if keys.len() > cap {
                 keys.truncate(cap);
@@ -772,7 +808,15 @@ impl MailGuardStateV1 {
             prev.day = prev.day.max(current.day);
             true
         });
-        features.truncate(MAX_FEATURE_COUNTERS);
+        if features.len() > MAX_FEATURE_COUNTERS {
+            // Keep the highest-evidence / most-recent counters deterministically instead of
+            // dropping arbitrary high-hash features (which could evict blocked senders).
+            features.sort_unstable_by_key(|f| {
+                std::cmp::Reverse((f.ham.saturating_add(f.spam), f.day, f.key))
+            });
+            features.truncate(MAX_FEATURE_COUNTERS);
+            features.sort_unstable_by_key(|f| f.key);
+        }
         self.total_ham = ham;
         self.total_spam = spam;
         self.features = features;

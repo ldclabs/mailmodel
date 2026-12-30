@@ -17,7 +17,11 @@ execFileSync(
     "-p",
     "mailmodel-ffi",
   ],
-  { cwd: ROOT, stdio: "inherit" }
+  {
+    cwd: ROOT,
+    stdio: "inherit",
+    env: { ...process.env, CARGO_PROFILE_RELEASE_OPT_LEVEL: "s" },
+  }
 );
 
 const metaJson = execFileSync(

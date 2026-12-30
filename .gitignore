@@ -26,3 +26,5 @@ python/*/src/mailmodel/_native/
 # macOS / IDEs
 .DS_Store
 .idea/
+
+misc/

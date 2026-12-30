@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 pub const VERDICT_VERSION: u8 = 1;
 
 /// Monotonic revision of the deterministic rule & statistical policy engine.
-pub const ENGINE_REV: u16 = 6;
+pub const ENGINE_REV: u16 = 7;
 
 /// Origin transport class of a message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +252,10 @@ pub enum GuardReasonCode {
     ReplyToUnrelatedFreemail,
     /// Raw HTML contains an `<input type="password">` credential harvesting field.
     HtmlPasswordForm,
+    /// Inline QR-code image paired with a phone-scan authentication/2FA lure ("quishing").
+    QrCodeAuthLure,
+    /// Outer `From` differs from signed inner envelope `From` or unauthorized resealed forward.
+    EnvelopeFromMismatch,
     /// Raw HTML contains a `<form>` submitting to an external origin.
     HtmlExternalForm,
     /// Raw HTML contains `<meta http-equiv="refresh">` auto-redirect.

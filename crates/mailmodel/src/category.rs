@@ -5,9 +5,9 @@
 
 use crate::html::HtmlFacts;
 use crate::links::{ParsedSender, is_freemail_domain};
-use crate::prior::says_something;
+use crate::prior::{hash_slices, says_something};
 use crate::rules::LinkSummary;
-use crate::text::{TextFacts, tokenize_for_prior};
+use crate::text::{TextFacts, lowercase_fast, tokenize_for_prior, truncate_utf8};
 use crate::types::{
     CategoryAssessment, CorrespondentOracle, GuardMessage, MailCategory, MessageSource,
 };
@@ -186,25 +186,12 @@ pub fn cat_length_factor(slot_count: usize) -> f32 {
 }
 
 fn cat_unigram_slot(prefix: &[u8], word: &str) -> u16 {
-    (hash32(&[prefix, word.as_bytes()]) % (CAT_UNIGRAM_SLOTS as u32)) as u16
+    (hash_slices(&[prefix, word.as_bytes()]) % (CAT_UNIGRAM_SLOTS as u32)) as u16
 }
 
 fn cat_bigram_slot(prefix: &[u8], first: &str, second: &str) -> u16 {
-    let h = hash32(&[prefix, first.as_bytes(), b"\x1f", second.as_bytes()]);
+    let h = hash_slices(&[prefix, first.as_bytes(), b"\x1f", second.as_bytes()]);
     (CAT_UNIGRAM_SLOTS as u16) + ((h % (CAT_BIGRAM_SLOTS as u32)) as u16)
-}
-
-fn hash32(parts: &[&[u8]]) -> u32 {
-    let mut hash = 0x811c_9dc5u32;
-    for part in parts {
-        for &byte in *part {
-            hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
-        }
-    }
-    hash ^= hash >> 15;
-    hash = hash.wrapping_mul(0x2c1b_3c6d);
-    hash ^= hash >> 13;
-    hash
 }
 
 #[inline]
@@ -320,28 +307,58 @@ pub fn protocol_and_grammar_logits(
     let (has_forum_url, has_social_url) =
         inspect_category_url_shapes(html, text, &sender.registrable);
 
-    let subj_lower = msg.subject.to_lowercase();
-    let body_sample = truncate_utf8(visible_body, 4_096).to_lowercase();
+    let subj_lower = lowercase_fast(msg.subject);
+    let body_sample = lowercase_fast(truncate_utf8(visible_body, 4_096));
 
     let subject_hits = GRAMMAR.scan(&subj_lower, false);
     let body_hits = GRAMMAR.scan(&body_sample, false);
     let has = |idx: usize| subject_hits[idx] != 0 || body_hits[idx] != 0;
+
     let sec_otp_subj = subject_hits[0] != 0;
     let sec_otp = sec_otp_subj || (!eff_unsub && body_hits[0] != 0);
     let order_ship_subj = subject_hits[1] != 0;
-    let order_ship = order_ship_subj || (!eff_unsub && body_hits[1] != 0);
+    let order_ship = order_ship_subj || (!sec_otp_subj && !eff_unsub && body_hits[1] != 0);
     let social_act = subject_hits[2] != 0 || (body_hits[2] != 0 && !is_devops_domain);
     let promo_subject = subject_hits[3] != 0;
-    let promo_deal = promo_subject || (body_hits[3] != 0 && !order_ship_subj && !sec_otp_subj);
+    let promo_body = body_hits[3] != 0;
+    let newsletter_subj = subject_hits[4] != 0;
     let newsletter_ed = has(4);
-    let update_alert = subject_hits[5] != 0 || (body_hits[5] != 0 && !promo_subject);
-    // A footer or generic list precedence is weak evidence. Look for a
-    // discussion, a personal reply or an automated service notification.
+    let update_subj = subject_hits[5] != 0;
+    let update_alert = update_subj || (body_hits[5] != 0 && !promo_subject && !order_ship_subj);
+    let automated_noreply_footer = has(6);
+    let marketing_footer = has(7);
+    let corporate_footer = has(8);
+    let unsub_footer = has(9);
+
     let bracket_tag = has_subject_list_tag(msg.subject);
     let discussion = has_forum_url
         || is_forum_domain
         || (eff_list_id && (bracket_tag || msg.has_thread_headers || !eff_unsub));
     let receipt = order_ship_subj && !sec_otp_subj && !promo_subject;
+    let service = sec_otp || update_alert || is_sec_or_bill_local || is_devops_domain;
+    let promo_deal =
+        promo_subject || (promo_body && !order_ship_subj && !sec_otp_subj && !update_subj);
+    let digest = newsletter_subj
+        || (newsletter_ed && (is_promo_local || eff_unsub || marketing_footer || unsub_footer));
+    let social_notice = !sec_otp
+        && !receipt
+        && (has_social_url || social_act || (is_social_domain && (any_list || is_noreply_or_bot)));
+    let heavy_marketing_layout = !is_known_correspondent
+        && !freemail
+        && !msg.has_thread_headers
+        && html.is_some_and(|h| h.images >= 6 && links.total_links >= 10);
+    let automated_layout = !is_known_correspondent
+        && !freemail
+        && !msg.has_thread_headers
+        && (automated_noreply_footer
+            || corporate_footer
+            || unsub_footer
+            || html.is_some_and(|h| h.images >= 4 && links.total_links >= 8));
+    let has_calendar_att = msg.attachments.iter().any(|a| {
+        !a.is_inline_cid
+            && (a.content_type.eq_ignore_ascii_case("text/calendar")
+                || a.filename.ends_with(".ics"))
+    });
     let human_reply = msg.has_thread_headers
         && !any_list
         && !is_noreply_or_bot
@@ -352,215 +369,246 @@ pub fn protocol_and_grammar_logits(
         && !is_order_local
         && !is_social_domain
         && !discussion;
-    let social_notice = !sec_otp
-        && !receipt
-        && (has_social_url || social_act || (is_social_domain && (any_list || is_noreply_or_bot)));
-    let service = sec_otp || update_alert || is_sec_or_bill_local || is_devops_domain;
-    let digest = subject_hits[4] != 0 || (newsletter_ed && (is_promo_local || eff_unsub));
-    let auto_template = has(6)
-        || (!is_known_correspondent
-            && !freemail
-            && html.is_some_and(|h| {
-                h.images >= 4 && links.total_links >= 8 && !msg.has_thread_headers
-            }));
 
-    // 1. Forums (`论坛`): RFC 2369 `List-Post: <mailto:...>` discussion lists & Discourse forums,
-    // excluding automated DevOps / issue-tracker `notifications@` / `noreply@` bots (which belong in Updates).
-    if is_devops_domain && (is_noreply_or_bot || eff_list_id || auto_template) {
-        z[UPDATES] += 4.8;
-        z[FORUMS] -= 3.5;
+    // 1. Forums (`论坛`): RFC 2369 `List-Post` discussion lists & forums (excluding DevOps bots
+    //    and one-way `noreply@` notifications that happen to carry `List-Id`).
+    if is_devops_domain && (is_noreply_or_bot || eff_list_id || automated_noreply_footer) {
+        z[UPDATES] += 4.4;
+        z[FORUMS] -= 4.5;
     } else if eff_list_post && discussion && !is_noreply_or_bot {
-        z[FORUMS] += 6.4;
-        z[PROMOTIONS] -= 2.0;
+        z[FORUMS] += 5.4;
+        z[PROMOTIONS] -= 1.8;
         z[UPDATES] -= 1.2;
     } else if eff_list_id && is_noreply_or_bot {
-        // One-way automated `noreply@` notifications carrying `List-Id` without `List-Post: mailto:`
-        // (e.g. automated Discourse / platform notifications) belong in `Updates` (`动态`).
-        z[UPDATES] += 3.0;
-        z[FORUMS] -= 2.4;
-        z[PRIMARY] -= 2.8;
-    } else if (is_forum_domain || (has_forum_url && (any_list || bracket_tag))) && !sec_otp {
-        z[FORUMS] += 5.2;
-        z[PROMOTIONS] -= 1.6;
-    } else if eff_list_id {
-        // `List-Id` without `List-Post: mailto:` is a one-way notification/marketing stream, not a forum.
-        z[UPDATES] += 2.2;
-        z[PROMOTIONS] += 0.8;
+        // One-way automated `noreply@` notifications carrying `List-Id` without `List-Post`
+        // (e.g. Discourse / platform digests) belong in `Updates`.
+        z[UPDATES] += 2.8;
         z[FORUMS] -= 3.2;
-        z[PRIMARY] -= 2.6;
+        z[PRIMARY] -= 2.4;
+    } else if (is_forum_domain || (has_forum_url && (any_list || bracket_tag))) && !sec_otp {
+        z[FORUMS] += 4.6;
+        z[PROMOTIONS] -= 1.4;
+    } else if eff_list_id {
+        z[FORUMS] -= 3.8;
+        z[PRIMARY] -= 2.4;
+        if service {
+            z[UPDATES] += 2.4;
+        } else {
+            z[UPDATES] += 1.6;
+            z[PROMOTIONS] += 0.8;
+        }
     } else {
-        // Without `List-Id`, `List-Post`, a forum host, or a forum thread URL, a message is never a mailing-list forum.
-        z[FORUMS] -= 4.8;
+        // Without mailing-list discussion headers, a forum host, or a forum thread URL, never Forums.
+        z[FORUMS] -= 6.5;
     }
 
-    // 2. Social (`社交`): Social-network domains & decentralized ActivityPub/social-graph notifications,
-    // yielding to `Updates` on subject-level OTP/security alerts and to `Purchases` on receipts.
+    // 2. Social (`社交`): Social-network domains, ActivityPub URLs, and social-graph notifications.
     if is_social_domain && !sec_otp && !order_ship_subj {
-        if any_list || is_noreply_or_bot || auto_template || social_act {
-            z[SOCIAL] += 7.8;
+        if any_list
+            || is_noreply_or_bot
+            || automated_noreply_footer
+            || corporate_footer
+            || marketing_footer
+            || unsub_footer
+            || social_act
+        {
+            z[SOCIAL] += 6.4;
+            z[PROMOTIONS] -= 2.0;
         } else {
-            z[PRIMARY] += 1.6;
+            z[PRIMARY] += 1.4;
         }
     }
     if has_social_url && !sec_otp && !order_ship {
-        z[SOCIAL] += 5.4;
+        z[SOCIAL] += 4.4;
+        z[PROMOTIONS] -= 1.4;
     }
     if social_act && !sec_otp && !order_ship {
-        z[SOCIAL] += if any_list || is_noreply_or_bot || auto_template {
-            4.8
+        z[SOCIAL] += if any_list
+            || is_noreply_or_bot
+            || marketing_footer
+            || corporate_footer
+            || unsub_footer
+        {
+            3.8
         } else {
-            2.8
+            2.2
         };
+        z[PROMOTIONS] -= 1.2;
+    }
+    if !is_social_domain && !social_notice {
+        z[SOCIAL] -= 2.0;
     }
 
-    // 3. Purchases (`购物`): 1:1 order confirmations, shipping/parcel tracking, and store purchase receipts.
+    // 3. Purchases (`购物`): E-commerce orders, shipping/parcel tracking, and store purchase receipts.
     if receipt {
-        z[PURCHASES] += 9.0;
+        z[PURCHASES] += 6.8;
         z[PROMOTIONS] -= 2.0;
-    } else if order_ship && !sec_otp {
-        if !eff_unsub && !promo_deal {
-            z[PURCHASES] += 7.6;
-        } else if order_ship_subj && !promo_deal {
-            z[PURCHASES] += 3.6;
+        z[UPDATES] -= 0.8;
+    } else if order_ship && !sec_otp && !promo_subject {
+        z[PURCHASES] += if !promo_deal && !eff_unsub {
+            5.0
+        } else if !promo_deal {
+            3.2
+        } else {
+            1.2
+        };
+    }
+    if is_order_local && !promo_subject && !sec_otp && (!service || order_ship) {
+        z[PURCHASES] += if !eff_unsub { 3.2 } else { 1.6 };
+    }
+    if !order_ship && !is_order_local {
+        z[PURCHASES] -= 2.2;
+    } else if is_sec_or_bill_local && !receipt && !is_order_local {
+        z[PURCHASES] -= 1.6;
+    }
+
+    // 4. Bulk / `List-Unsubscribe` baseline: separates commercial/editorial blasts (`Promotions`)
+    //    from authenticated transactional/service notices (`Updates`).
+    let has_promo_clue =
+        promo_deal || digest || is_promo_local || marketing_footer || heavy_marketing_layout;
+    if eff_unsub && !discussion && !msg.has_thread_headers && !receipt {
+        z[PRIMARY] -= 3.0;
+        if service || is_devops_domain || (!has_promo_clue && is_noreply_or_bot) {
+            z[UPDATES] += 2.4;
+            z[PROMOTIONS] += 0.2;
+        } else if !social_notice {
+            if has_promo_clue {
+                z[PROMOTIONS] += 2.0;
+                z[UPDATES] += 0.8;
+            } else {
+                z[UPDATES] += 1.8;
+                z[PROMOTIONS] += 1.2;
+            }
+            if !order_ship {
+                z[PURCHASES] -= 1.8;
+            }
         }
     }
-    if is_order_local && !promo_deal && !sec_otp && (!service || order_ship) {
-        z[PURCHASES] += if !eff_unsub { 4.0 } else { 1.4 };
-    }
 
-    // 4. Shared Automated Bulk baseline (`List-Unsubscribe` without `List-Post: mailto:`).
-    if eff_unsub && !discussion && !msg.has_thread_headers && !receipt {
-        z[UPDATES] += 2.3;
-        z[PROMOTIONS] += 1.2;
-        z[PRIMARY] -= 3.4;
-        z[PURCHASES] -= 2.6;
-    }
-
-    // 5. Promotions (`推广`): Coupons/discounts, product launches/webinars, editorial digests, marketing senders.
-    if promo_deal {
-        z[PROMOTIONS] += if any_list || !msg.has_thread_headers {
-            4.2
-        } else {
-            1.8
-        };
-        z[UPDATES] -= 1.0;
-        z[PRIMARY] -= 2.2;
-    }
-    if digest && !service && (any_list || is_promo_local || is_noreply_or_bot || auto_template) {
-        z[PROMOTIONS] += 3.2;
-        z[UPDATES] -= 0.6;
+    // 5. Promotions (`推广`): Deals, coupons, product launches, editorial newsletters, marketing blasts.
+    if promo_subject && !sec_otp_subj && !receipt {
+        z[PROMOTIONS] += 4.2;
+        z[UPDATES] -= 1.2;
         z[PRIMARY] -= 2.0;
+    } else if promo_deal && !service {
+        z[PROMOTIONS] += if any_list || marketing_footer || unsub_footer || heavy_marketing_layout {
+            3.0
+        } else {
+            1.4
+        };
+        z[UPDATES] -= 0.8;
+        z[PRIMARY] -= 1.6;
     }
-    if is_promo_local && !service && !order_ship && (digest || promo_deal || any_list) {
-        z[PROMOTIONS] += 3.2;
+    if digest && !service && !receipt {
+        z[PROMOTIONS] += 2.8;
+        z[UPDATES] -= 0.8;
+        z[PRIMARY] -= 1.8;
+    }
+    if is_promo_local
+        && !service
+        && !order_ship
+        && (digest || promo_deal || any_list || marketing_footer || unsub_footer)
+    {
+        z[PROMOTIONS] += 2.8;
         z[UPDATES] -= 0.6;
-        z[PRIMARY] -= 2.2;
+        z[PRIMARY] -= 1.8;
     }
-    if let Some(h) = html
-        && h.images >= 6
-        && links.total_links >= 10
-        && eff_unsub
-        && !eff_list_post
-        && !sec_otp
-        && !update_alert
-        && !is_sec_or_bill_local
+    if marketing_footer
+        && !service
+        && !is_noreply_or_bot
+        && !discussion
+        && !receipt
+        && !social_notice
+        && !is_known_correspondent
+    {
+        z[PROMOTIONS] += 1.6;
+        z[PRIMARY] -= 1.2;
+    }
+    if heavy_marketing_layout
+        && (eff_unsub || marketing_footer || unsub_footer)
+        && !service
+        && !receipt
+        && !discussion
     {
         z[PROMOTIONS] += 1.8;
+        z[UPDATES] -= 0.6;
     }
 
-    // Distinguish an editorial or service notification from a commercial offer.
-    if any_list && !promo_deal && !digest && !is_promo_local && !discussion && !receipt {
-        z[UPDATES] += 1.5;
-        z[PROMOTIONS] -= 0.8;
-    }
-    if promo_subject && !sec_otp_subj && !receipt {
-        z[PROMOTIONS] += 2.2;
-    }
-    if !any_list
-        && !is_noreply_or_bot
-        && !service
-        && !order_ship
-        && !promo_deal
-        && (msg.has_thread_headers || is_known_correspondent || freemail)
-    {
-        z[PRIMARY] += 2.0;
-    }
-
-    if eff_unsub
-        && !receipt
-        && !service
-        && !discussion
-        && !social_notice
-        && (is_promo_local
-            || newsletter_ed
-            || (links.total_links >= 8 && !msg.has_thread_headers && !is_noreply_or_bot))
-    {
-        z[PROMOTIONS] += 2.4;
-    }
-    if !any_list
-        && !is_noreply_or_bot
-        && !service
-        && !order_ship
-        && !promo_deal
-        && !sender.display_name.is_empty()
-        && (msg.has_thread_headers || links.total_links < 2)
-        && html.is_none_or(|h| h.images <= 2)
-    {
-        z[PRIMARY] += 1.8;
-    }
-    // 6. Updates (`动态`): OTP/security alerts, bank/crypto/billing notices, cloud/CI/DevOps & travel updates.
+    // 6. Updates (`动态`): OTP/security alerts, billing/statements, DevOps/CI, calendar & automated notices.
     if sec_otp {
-        z[UPDATES] += 5.8;
-        z[PROMOTIONS] -= 2.5;
-        z[SOCIAL] -= 2.0;
-        z[PRIMARY] -= 2.8;
+        z[UPDATES] += 5.2;
+        z[PROMOTIONS] -= 2.2;
+        z[SOCIAL] -= 1.8;
+        z[PRIMARY] -= 2.6;
     }
-    if update_alert {
-        z[UPDATES] += 3.8;
-        z[PROMOTIONS] -= 1.4;
-        z[PRIMARY] -= 2.2;
+    if update_alert && !receipt {
+        z[UPDATES] += if update_subj { 3.8 } else { 2.6 };
+        z[PROMOTIONS] -= if update_subj { 1.4 } else { 0.8 };
+        z[PRIMARY] -= 1.8;
     }
-    if is_noreply_or_bot {
+    if is_sec_or_bill_local && !receipt {
         z[UPDATES] += 2.6;
-        z[PRIMARY] -= 3.4;
-    } else if auto_template {
-        z[UPDATES] += 2.2;
-        z[PRIMARY] -= 2.4;
-    }
-    if is_sec_or_bill_local {
-        z[UPDATES] += 2.8;
         z[PROMOTIONS] -= 1.0;
+        z[PRIMARY] -= 2.0;
+    }
+    if is_noreply_or_bot && !receipt && !social_notice && !promo_subject && !digest {
+        z[UPDATES] += 2.4;
+        z[PRIMARY] -= 2.8;
+    } else if automated_layout && !receipt && !social_notice && !promo_subject && !digest {
+        z[UPDATES] += 2.0;
         z[PRIMARY] -= 2.2;
+    }
+    if !any_list
+        && !freemail
+        && !msg.has_thread_headers
+        && !is_known_correspondent
+        && links.total_links > 3
+        && !receipt
+        && !order_ship
+        && !promo_subject
+    {
+        z[UPDATES] += 1.6;
+    }
+    if has_calendar_att && !promo_subject && !receipt {
+        z[UPDATES] += 2.0;
     }
 
     // 7. Primary (`主要`): Direct 1:1 human & business correspondence.
-    if !any_list
-        && !is_noreply_or_bot
-        && !auto_template
-        && !is_promo_local
-        && !is_sec_or_bill_local
-        && !is_order_local
-        && !sec_otp
-        && !update_alert
-        && !order_ship
-    {
-        z[PRIMARY] += 4.2;
-        if msg.has_thread_headers {
-            z[PRIMARY] += 2.6;
-        }
-        if freemail {
-            z[PRIMARY] += 2.0;
-        }
-    } else if msg.has_thread_headers && !any_list && !is_noreply_or_bot && !sec_otp {
-        z[PRIMARY] += 3.2;
+    if human_reply {
+        z[PRIMARY] += 4.6;
+        z[UPDATES] -= 1.0;
     }
     if is_known_correspondent
         && !any_list
         && !is_noreply_or_bot
-        && !auto_template
         && !is_promo_local
+        && !sec_otp_subj
+        && !receipt
+        && !discussion
     {
-        z[PRIMARY] += 3.8;
+        z[PRIMARY] += 4.2;
+        z[UPDATES] -= 1.0;
+    }
+    if !any_list
+        && !is_noreply_or_bot
+        && !automated_layout
+        && !marketing_footer
+        && !service
+        && !order_ship
+        && !is_order_local
+        && !is_promo_local
+        && !promo_subject
+        && !digest
+        && !social_notice
+        && !discussion
+    {
+        z[PRIMARY] += 3.4;
+        if freemail {
+            z[PRIMARY] += 1.8;
+        }
+        if html.is_none() || (links.total_links <= 2 && html.is_none_or(|h| h.images <= 1)) {
+            z[PRIMARY] += 1.2;
+        }
     }
     if matches!(
         msg.auth.source,
@@ -568,63 +616,9 @@ pub fn protocol_and_grammar_logits(
     ) && !msg.is_ai_origin
         && !any_list
     {
-        z[PRIMARY] += 3.6;
+        z[PRIMARY] += 3.2;
     }
 
-    // Keep residual collisions or an unrelated offer in the footer from
-    // overwhelming high precision subject and conversation signals.
-    if social_notice && !is_devops_domain {
-        z[SOCIAL] += 2.5;
-        z[PROMOTIONS] -= 2.5;
-    } else if !order_ship && !is_order_local {
-        z[PURCHASES] -= 2.0;
-    }
-    if human_reply {
-        z[PRIMARY] += 3.0;
-        z[UPDATES] -= 1.0;
-    }
-    if !any_list
-        && !freemail
-        && !msg.has_thread_headers
-        && !is_known_correspondent
-        && (links.total_links > 3 || has(6))
-        && !receipt
-        && !order_ship
-        && !promo_subject
-    {
-        z[UPDATES] += 1.8;
-    }
-    if !is_social_domain && !social_notice {
-        z[SOCIAL] -= 2.0;
-    }
-    if is_sec_or_bill_local && !receipt {
-        z[PURCHASES] -= 2.0;
-    }
-    if !order_ship_subj && !is_order_local && (service || body_hits[1] == 0) {
-        z[PURCHASES] -= 2.0;
-    }
-    if order_ship && (is_order_local || receipt) && !sec_otp {
-        z[PURCHASES] += 2.0;
-    }
-    if !any_list
-        && !is_noreply_or_bot
-        && !auto_template
-        && !order_ship
-        && !sec_otp
-        && (msg.has_thread_headers || is_known_correspondent)
-        && !discussion
-    {
-        z[PRIMARY] += 3.0;
-    }
-    if eff_unsub
-        && !promo_subject
-        && !digest
-        && !is_promo_local
-        && (service || is_noreply_or_bot)
-        && !discussion
-    {
-        z[UPDATES] += 2.2;
-    }
     z
 }
 
@@ -813,6 +807,9 @@ fn is_updates_role_local(base: &str) -> bool {
             | "bookings"
             | "reservation"
             | "reservations"
+            | "calendar"
+            | "invites"
+            | "travel"
     )
 }
 
@@ -855,7 +852,6 @@ fn is_promotions_role_local(base: &str) -> bool {
             | "campaign"
             | "campaigns"
             | "growth"
-            | "hello"
             | "discover"
             | "editor"
             | "editors"
@@ -901,7 +897,11 @@ fn inspect_category_url_shapes(
         .take(32);
 
     for u in urls {
-        let lower = u.to_ascii_lowercase();
+        let lower: std::borrow::Cow<'_, str> = if u.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(u.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(u)
+        };
         let Some(after_scheme) = lower
             .strip_prefix("https://")
             .or_else(|| lower.strip_prefix("http://"))
@@ -930,7 +930,10 @@ fn inspect_category_url_shapes(
         if (allow_at_handle
             && same_sender_host
             && path.starts_with("/@")
-            && path[2..].bytes().take(1).all(|b| b.is_ascii_alphanumeric()))
+            && path[2..]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric()))
             || (path.starts_with("/users/")
                 && (path.contains("/statuses/") || path.contains("/follow")))
             || path.contains("/friend-requests")
@@ -959,373 +962,384 @@ fn has_subject_list_tag(subject: &str) -> bool {
     false
 }
 
-static GRAMMAR: std::sync::LazyLock<crate::text::PhraseIndex<7>> = std::sync::LazyLock::new(|| {
-    crate::text::PhraseIndex::new([
-        // security_otp_grammar
-        &[
-            "verification code",
-            "security code",
-            "confirmation code",
-            "one-time password",
-            "one-time code",
-            "verify your email",
-            "confirm your email",
-            "reset your password",
-            "password reset",
-            "new sign-in",
-            "new login",
-            "login alert",
-            "security alert",
-            "two-factor",
-            "magic link",
-            "验证码",
-            "动态码",
-            "校验码",
-            "重置密码",
-            "找回密码",
-            "验证您的邮箱",
-            "确认您的邮箱",
-            "登录提醒",
-            "安全提醒",
-            "异地登录",
-            "双重验证",
-            "認証コード",
-            "確認コード",
-            "パスワードの再設定",
-            "bestätigungscode",
-            "passwort zurücksetzen",
-            "code de vérification",
-            "código de verificación",
-        ],
-        // order_shipping_grammar
-        &[
-            "payment receipt",
-            "purchase receipt",
-            "shipment confirmation",
-            "order has been",
-            "order received",
-            "order placed",
-            "refund for your order",
-            "purchase successful",
-            "purchase of ",
-            "parcel is on",
-            "shipping confirmation",
-            "支付凭证",
-            "购物凭证",
-            "订单支付",
-            "物流更新",
-            "货物已",
-            "ご注文",
-            "注文番号",
-            "commande n°",
-            "pedido enviado",
-            "your order is",
-            "payment confirmation",
-            "delivery update",
-            "package has been",
-            "purchase details",
-            "电子收据",
-            "交易成功",
-            "your payment to ",
-            "order #",
-            "parcel delivered",
-            "invoice for your order",
-            "receipt for your payment",
-            "your purchase",
-            "payment to ",
-            "支付成功通知",
-            "付款成功",
-            "付款收据",
-            "消费凭证",
-            "支付收据",
-            "您的购买",
-            "交易凭证",
-            "行程订单",
-            "order confirmation",
-            "your order #",
-            "order number",
-            "thank you for your order",
-            "thanks for your order",
-            "has shipped",
-            "been shipped",
-            "out for delivery",
-            "tracking number",
-            "track your package",
-            "delivery confirmation",
-            "your receipt from ",
-            "receipt from ",
-            "receipt for ",
-            "thank you for your purchase",
-            "thanks for your purchase",
-            "purchase confirmation",
-            "order summary",
-            "order details",
-            "item shipped",
-            "package delivered",
-            "google play order",
-            "订单确认",
-            "您的订单",
-            "订单已",
-            "订单详情",
-            "已发货",
-            "正在派送",
-            "运单号",
-            "快递单号",
-            "物流跟踪",
-            "包裹已",
-            "购买收据",
-            "交易收据",
-            "感谢您的购买",
-            "购买成功",
-            "ご注文の確認",
-            "発送のお知らせ",
-            "商品を発送",
-            "追跡番号",
-            "bestellbestätigung",
-            "versandbestätigung",
-            "sendungsverfolgung",
-            "confirmation de commande",
-            "votre commande",
-            "confirmación de pedido",
-        ],
-        // social_activity_grammar
-        &[
-            "followed you",
-            "started following",
-            "new follower",
-            "mentioned you",
-            "replied to your",
-            "commented on your",
-            "liked your",
-            "favourited your",
-            "favorited your",
-            "boosted your",
-            "reblogged your",
-            "retweeted your",
-            "connection request",
-            "friend request",
-            "invited you to connect",
-            "tagged you in",
-            "关注了你",
-            "新粉丝",
-            "赞了你的",
-            "喜欢了你的",
-            "评论了你的",
-            "回复了你的评论",
-            "转发了你的",
-            "提到了你",
-            "好友请求",
-            "邀请你建立联系",
-            "フォローしました",
-            "新しいフォロワー",
-            "お気に入りに登録",
-            "ブーストしました",
-            "folgt dir",
-            "hat deinen beitrag",
-            "vous suit",
-            "a aimé votre",
-            "te sigue",
-            "seguindo você",
-            "подписался на вас",
-        ],
-        // promo_discount_grammar
-        &[
-            "% off",
-            "save $",
-            "discount code",
-            "promo code",
-            "coupon code",
-            "save up to",
-            "get up to",
-            "sale ends",
-            "off your first",
-            "off your next",
-            "discount on",
-            "优惠活动",
-            "专属优惠",
-            "限时折扣",
-            "折起",
-            "flash sale",
-            "limited time offer",
-            "limited-time offer",
-            "black friday",
-            "cyber monday",
-            "shop now",
-            "claim offer",
-            "exclusive deal",
-            "early bird",
-            "free trial",
-            "upgrade to pro",
-            "upgrade to plus",
-            "limited time",
-            "special offer",
-            "product launch",
-            "announcing ",
-            "优惠券",
-            "代金券",
-            "限时优惠",
-            "限时特惠",
-            "立减",
-            "满减",
-            "领券",
-            "大促",
-            "抢购",
-            "免费试用",
-            "新品上市",
-            "会员专享",
-            "升级专业版",
-            "重磅发布",
-            "クーポン",
-            "期間限定セール",
-            "割引",
-            "rabatt",
-            "gutschein",
-            "sonderangebot",
-        ],
-        // editorial_newsletter_grammar
-        &[
-            "weekly digest",
-            "monthly digest",
-            "weekly roundup",
-            "monthly roundup",
-            "newsletter",
-            "stories for ",
-            "top stories",
-            "recommended for you",
-            "min read",
-            "minute read",
-            "webinar",
-            "register today",
-            "join us live",
-            "introducing ",
-            "what's new in ",
-            "周报",
-            "周刊",
-            "月刊",
-            "精选推荐",
-            "为你推荐",
-            "热门文章",
-            "阅读全文",
-            "线上研讨会",
-            "直播报名",
-            "立即报名",
-        ],
-        // service_or_billing_update_grammar
-        &[
-            "password changed",
-            "security notification",
-            "security notice",
-            "new device",
-            "service notice",
-            "account activity",
-            "subscription confirmation",
-            "action required",
-            "login successful",
-            "已登录",
-            "安全通知",
-            "账号变更",
-            "服务通知",
-            "业务提醒",
-            "subscription updated",
-            "your account has",
-            "statement for",
-            "自动扣款",
-            "服务变更",
-            "monthly statement",
-            "account statement",
-            "statement is ready",
-            "electronic invoice",
-            "payment received",
-            "payment failed",
-            "payment due",
-            "subscription renewal",
-            "auto-renewal",
-            "domain expiration",
-            "certificate expiration",
-            "usage alert",
-            "quota",
-            "withdrawal",
-            "deposit confirmed",
-            "payout",
-            "transaction alert",
-            "balance alert",
-            "build failed",
-            "workflow run",
-            "pull request",
-            "merged #",
-            "closed #",
-            "boarding pass",
-            "flight confirmation",
-            "itinerary",
-            "privacy policy update",
-            "terms of service",
-            "电子发票",
-            "月度账单",
-            "信用卡账单",
-            "电子账单",
-            "还款提醒",
-            "续费提醒",
-            "到期提醒",
-            "扣款成功",
-            "交易提醒",
-            "消费提醒",
-            "动账提醒",
-            "提现",
-            "充值",
-            "余额变动",
-            "告警通知",
-            "监控告警",
-            "工单",
-            "域名到期",
-            "证书到期",
-            "备案",
-            "构建失败",
-            "行程单",
-            "航班提醒",
-            "火车票",
-            "出票成功",
-            "酒店预订",
-        ],
-        // automated_template_markers
-        &[
-            "do not reply",
-            "don't reply to this",
-            "please do not reply",
-            "automated message",
-            "automated email",
-            "automatically generated",
-            "all rights reserved",
-            "notification settings",
-            "email preferences",
-            "manage preferences",
-            "unsubscribe from",
-            "click here to unsubscribe",
-            "view in browser",
-            "view this email in your browser",
-            "请勿直接回复",
-            "请勿回复此邮件",
-            "系统自动发送",
-            "此邮件由系统自动",
-            "版权所有",
-            "退订",
-            "取消订阅",
-            "尊敬的客户",
-            "尊敬的用户",
-            "亲爱的用户",
-        ],
-    ])
-});
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
+static GRAMMAR: std::sync::LazyLock<crate::text::PhraseIndex<10>> =
+    std::sync::LazyLock::new(|| {
+        crate::text::PhraseIndex::new([
+            // security_otp_grammar
+            &[
+                "verification code",
+                "security code",
+                "confirmation code",
+                "one-time password",
+                "one-time code",
+                "verify your email",
+                "confirm your email",
+                "reset your password",
+                "password reset",
+                "new sign-in",
+                "new login",
+                "login alert",
+                "security alert",
+                "two-factor",
+                "magic link",
+                "验证码",
+                "动态码",
+                "校验码",
+                "重置密码",
+                "找回密码",
+                "验证您的邮箱",
+                "确认您的邮箱",
+                "登录提醒",
+                "安全提醒",
+                "异地登录",
+                "双重验证",
+                "認証コード",
+                "確認コード",
+                "パスワードの再設定",
+                "bestätigungscode",
+                "passwort zurücksetzen",
+                "code de vérification",
+                "código de verificación",
+            ],
+            // order_shipping_grammar (e-commerce orders, parcels, store receipts; excludes generic bank transfers)
+            &[
+                "purchase receipt",
+                "shipment confirmation",
+                "order has been",
+                "order received",
+                "order placed",
+                "refund for your order",
+                "purchase successful",
+                "purchase of ",
+                "parcel is on",
+                "shipping confirmation",
+                "购物凭证",
+                "订单支付",
+                "物流更新",
+                "货物已",
+                "ご注文",
+                "注文番号",
+                "commande n°",
+                "pedido enviado",
+                "your order is",
+                "delivery update",
+                "package has been",
+                "purchase details",
+                "order #",
+                "parcel delivered",
+                "invoice for your order",
+                "your purchase",
+                "消费凭证",
+                "您的购买",
+                "行程订单",
+                "order confirmation",
+                "your order #",
+                "order number",
+                "thank you for your order",
+                "thanks for your order",
+                "has shipped",
+                "been shipped",
+                "out for delivery",
+                "tracking number",
+                "track your package",
+                "delivery confirmation",
+                "your receipt from ",
+                "receipt from ",
+                "thank you for your purchase",
+                "thanks for your purchase",
+                "purchase confirmation",
+                "order receipt",
+                "receipt for your purchase",
+                "your order from",
+                "thanks for shopping",
+                "thank you for shopping",
+                "arriving today",
+                "已下单",
+                "下单成功",
+                "发货通知",
+                "商品已发货",
+                "order summary",
+                "order details",
+                "item shipped",
+                "package delivered",
+                "google play order",
+                "订单确认",
+                "您的订单",
+                "订单已",
+                "订单详情",
+                "已发货",
+                "正在派送",
+                "运单号",
+                "快递单号",
+                "物流跟踪",
+                "包裹已",
+                "购买收据",
+                "感谢您的购买",
+                "购买成功",
+                "ご注文の確認",
+                "発送のお知らせ",
+                "商品を発送",
+                "追跡番号",
+                "bestellbestätigung",
+                "versandbestätigung",
+                "sendungsverfolgung",
+                "confirmation de commande",
+                "votre commande",
+                "confirmación de pedido",
+            ],
+            // social_activity_grammar
+            &[
+                "followed you",
+                "started following",
+                "new follower",
+                "mentioned you",
+                "replied to your",
+                "commented on your",
+                "liked your",
+                "favourited your",
+                "favorited your",
+                "boosted your",
+                "reblogged your",
+                "retweeted your",
+                "connection request",
+                "friend request",
+                "invited you to connect",
+                "tagged you in",
+                "关注了你",
+                "新粉丝",
+                "赞了你的",
+                "喜欢了你的",
+                "评论了你的",
+                "回复了你的评论",
+                "转发了你的",
+                "提到了你",
+                "好友请求",
+                "邀请你建立联系",
+                "フォローしました",
+                "新しいフォロワー",
+                "お気に入りに登録",
+                "ブーストしました",
+                "folgt dir",
+                "hat deinen beitrag",
+                "vous suit",
+                "a aimé votre",
+                "te sigue",
+                "seguindo você",
+                "подписался на вас",
+            ],
+            // promo_discount_grammar
+            &[
+                "% off",
+                "save $",
+                "discount code",
+                "promo code",
+                "coupon code",
+                "save up to",
+                "get up to",
+                "sale ends",
+                "off your first",
+                "off your next",
+                "discount on",
+                "优惠活动",
+                "专属优惠",
+                "限时折扣",
+                "折起",
+                "flash sale",
+                "limited time offer",
+                "limited-time offer",
+                "black friday",
+                "cyber monday",
+                "shop now",
+                "claim offer",
+                "exclusive deal",
+                "early bird",
+                "free trial",
+                "upgrade to pro",
+                "upgrade to plus",
+                "limited time",
+                "special offer",
+                "product launch",
+                "announcing ",
+                "优惠券",
+                "代金券",
+                "限时优惠",
+                "限时特惠",
+                "立减",
+                "满减",
+                "领券",
+                "大促",
+                "抢购",
+                "免费试用",
+                "新品上市",
+                "会员专享",
+                "升级专业版",
+                "重磅发布",
+                "クーポン",
+                "期間限定セール",
+                "割引",
+                "rabatt",
+                "gutschein",
+                "sonderangebot",
+            ],
+            // editorial_newsletter_grammar
+            &[
+                "weekly digest",
+                "monthly digest",
+                "weekly roundup",
+                "monthly roundup",
+                "newsletter",
+                "stories for ",
+                "top stories",
+                "recommended for you",
+                "min read",
+                "minute read",
+                "webinar",
+                "register today",
+                "join us live",
+                "introducing ",
+                "what's new in ",
+                "this week in ",
+                "read online",
+                "edition #",
+                "issue #",
+                "周报",
+                "周刊",
+                "月刊",
+                "精选推荐",
+                "为你推荐",
+                "热门文章",
+                "阅读全文",
+                "线上研讨会",
+                "直播报名",
+                "立即报名",
+            ],
+            // service_or_billing_update_grammar
+            &[
+                "password changed",
+                "password has been",
+                "security notification",
+                "security notice",
+                "new device",
+                "service notice",
+                "account activity",
+                "subscription confirmation",
+                "action required",
+                "login successful",
+                "billing statement",
+                "your invoice",
+                "invoice #",
+                "support ticket",
+                "ticket #",
+                "scheduled maintenance",
+                "status update",
+                "已登录",
+                "安全通知",
+                "账号变更",
+                "服务通知",
+                "业务提醒",
+                "审核通过",
+                "审核结果",
+                "实名认证",
+                "subscription updated",
+                "your account has",
+                "statement for",
+                "自动扣款",
+                "服务变更",
+                "monthly statement",
+                "account statement",
+                "statement is ready",
+                "electronic invoice",
+                "payment received",
+                "payment failed",
+                "payment due",
+                "payment confirmation",
+                "subscription renewal",
+                "auto-renewal",
+                "domain expiration",
+                "certificate expiration",
+                "usage alert",
+                "quota",
+                "withdrawal",
+                "deposit confirmed",
+                "payout",
+                "transaction alert",
+                "balance alert",
+                "build failed",
+                "workflow run",
+                "pull request",
+                "merged #",
+                "closed #",
+                "boarding pass",
+                "flight confirmation",
+                "itinerary",
+                "privacy policy update",
+                "terms of service",
+                "电子发票",
+                "月度账单",
+                "信用卡账单",
+                "电子账单",
+                "还款提醒",
+                "续费提醒",
+                "到期提醒",
+                "扣款成功",
+                "交易提醒",
+                "消费提醒",
+                "动账提醒",
+                "提现",
+                "充值",
+                "余额变动",
+                "告警通知",
+                "监控告警",
+                "工单",
+                "域名到期",
+                "证书到期",
+                "备案",
+                "构建失败",
+                "行程单",
+                "航班提醒",
+                "火车票",
+                "出票成功",
+                "酒店预订",
+            ],
+            // automated_noreply_footer (strong transactional/system automation signals -> Updates)
+            &[
+                "do not reply",
+                "don't reply to this",
+                "please do not reply",
+                "automated message",
+                "automated email",
+                "automatically generated",
+                "notification settings",
+                "请勿直接回复",
+                "请勿回复此邮件",
+                "系统自动发送",
+                "此邮件由系统自动",
+            ],
+            // marketing_footer (newsletter / mailing-campaign chrome -> Promotions unless service/forum)
+            &[
+                "view in browser",
+                "view this email in your browser",
+                "click here to unsubscribe",
+                "unsubscribe from this list",
+            ],
+            // corporate_footer (non-personal organizational templates for strangers -> not Primary)
+            &[
+                "all rights reserved",
+                "版权所有",
+                "尊敬的客户",
+                "尊敬的用户",
+                "亲爱的用户",
+            ],
+            // unsub_footer (explicit subscription/preference footers -> non-Primary automated/bulk)
+            &[
+                "unsubscribe from",
+                "email preferences",
+                "manage preferences",
+                "退订",
+                "取消订阅",
+            ],
+        ])
+    });
 
 #[cfg(test)]
 mod tests {

@@ -609,3 +609,70 @@ fn legacy_numeric_identifiers_roundtrip_as_lossless_strings() {
     state.zeroize();
     assert_eq!(state, MailGuardStateV1::default());
 }
+
+#[test]
+fn burst_of_spam_votes_preserves_prior_ham_vocabulary_and_blocked_senders() {
+    let salt = derive_guard_salt(b"balanced-bucket-retention");
+    let mut state = MailGuardStateV1::default();
+
+    // Mark 6 legitimate emails containing ordinary business wording (`hello`, `please`, `thanks`, `regards`).
+    for i in 0..6 {
+        let from = format!("peer{i}@partner{i}.example");
+        let text = format!(
+            "Hello team please review the quarterly roadmap notes number{i} thanks and best regards"
+        );
+        let msg = GuardMessage {
+            from: &from,
+            subject: "Quarterly roadmap notes",
+            text: &text,
+            ..GuardMessage::default()
+        };
+        learn(
+            &mut state,
+            &salt,
+            &format!("ham-{i}"),
+            FeedbackLabel::NotSpam,
+            &msg,
+        );
+    }
+
+    // Now mark 12 spam emails in a row that ALSO contain `hello`, `please`, `thanks`, `regards`.
+    for i in 0..12 {
+        let from = format!("promo{i}@casino-blast{i}.biz");
+        let text = format!(
+            "Hello please claim your exclusive jackpot free spins promo{i} thanks and best regards"
+        );
+        let msg = GuardMessage {
+            from: &from,
+            subject: "Jackpot bonus waiting",
+            text: &text,
+            ..GuardMessage::default()
+        };
+        learn(
+            &mut state,
+            &salt,
+            &format!("spam-{i}"),
+            FeedbackLabel::Spam,
+            &msg,
+        );
+    }
+
+    // A fresh legitimate email with those shared everyday words must NOT be falsely flagged
+    // because the 6 earlier ham votes retained their content tokens!
+    let fresh_ham = GuardMessage {
+        from: "newpeer@fresh-studio.example",
+        subject: "Roadmap notes follow up",
+        text: "Hello team, please review the roadmap notes. Thanks and best regards.",
+        ..GuardMessage::default()
+    };
+    let verdict = evaluate(
+        &fresh_ham,
+        &EmptyOracle,
+        Some((&state, &salt)),
+        Some("fresh"),
+    );
+    assert!(
+        !verdict.spam.flagged,
+        "burst of 12 spam votes must not erase ham vocabulary: {verdict:?}"
+    );
+}

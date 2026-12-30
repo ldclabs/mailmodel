@@ -68,7 +68,7 @@ static TABLE: &[u8; TABLE_BYTES] = include_bytes!("spam_words.bin");
 pub const FOLD_FROM: f32 = 7.6;
 
 /// Additional threshold for mail carrying list headers or linking to several domains.
-pub const BULK_FOLD_FROM: f32 = 9.3;
+pub const BULK_FOLD_FROM: f32 = 8.7;
 
 /// For direct image-free solicitations, Head 0 must clear `DIRECT_FOLD_FROM` and Head 1 `DIRECT_BULK_FROM`.
 pub const DIRECT_FOLD_FROM: f32 = 5.8;
@@ -76,7 +76,7 @@ pub const DIRECT_BULK_FROM: f32 = 4.8;
 
 /// High-assurance ceiling above which even a domain-self-consistent unknown sender is folded
 /// when both heads strongly agree the prose is blatant spam.
-pub const SELF_CONSISTENT_FOLD_FROM: f32 = 9.9;
+pub const SELF_CONSISTENT_FOLD_FROM: f32 = 9.3;
 
 /// Reduced threshold applied when the receiving MX seals a newly-registered domain (`< 14` days old).
 pub const NRD_FOLD_FROM: f32 = 3.0;
@@ -148,11 +148,56 @@ pub fn word_slots_ignoring(
     slots
 }
 
-/// Merge sender display-name (`fn:`) metadata unigram slots into an existing sorted `slots`
-/// vector while maintaining sorted deduplicated order.
-pub fn extend_display_name_slots_ignoring(
+/// Extract normalized, deduplicated alphabetic URL-path segments (`up:`) from `urls` (capped at 12).
+pub fn extract_url_path_words<'a>(urls: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for url in urls.take(24) {
+        let Some(after_scheme) = url.find("://").map(|i| &url[i + 3..]) else {
+            continue;
+        };
+        let Some(slash) = after_scheme.find('/') else {
+            continue;
+        };
+        let path = after_scheme[slash + 1..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        for seg in path.split(['/', '-', '_', '.']) {
+            if !(3..=20).contains(&seg.len()) || !seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+                continue;
+            }
+            let lower = seg.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "css" | "woff"
+            ) {
+                continue;
+            }
+            if !out.contains(&lower) {
+                out.push(lower);
+                if out.len() >= 12 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract a pure-ASCII alphabetic sender local-part role (`loc:`) such as `promo`, `billing`, `noreply`.
+pub fn sender_local_role(local: &str) -> Option<&str> {
+    let base = local.split(['+', '.', '-', '_']).next().unwrap_or(local);
+    ((3..=16).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then_some(base)
+}
+
+/// Merge sender display-name (`fn:`), sender local-part (`loc:`), and URL-path (`up:`) metadata
+/// unigram slots into an existing sorted `slots` vector while maintaining sorted deduplicated order.
+pub fn extend_metadata_slots_ignoring(
     slots: &mut Vec<u32>,
     name_words: &[String],
+    local_role: Option<&str>,
+    url_path_words: &[String],
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) {
     let keep = |word: &str| says_something(word) && !ignore.is_some_and(|skip| skip(word));
@@ -161,10 +206,34 @@ pub fn extend_display_name_slots_ignoring(
         slots.push(meta_slot(b"fn:", w));
         added = true;
     }
+    if let Some(role) = local_role
+        && keep(role)
+    {
+        slots.push(meta_slot(b"loc:", role));
+        added = true;
+    }
+    for w in url_path_words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| keep(w))
+    {
+        slots.push(meta_slot(b"up:", w));
+        added = true;
+    }
     if added {
         slots.sort_unstable();
         slots.dedup();
     }
+}
+
+/// Merge sender display-name (`fn:`) metadata unigram slots into an existing sorted `slots`
+/// vector while maintaining sorted deduplicated order.
+pub fn extend_display_name_slots_ignoring(
+    slots: &mut Vec<u32>,
+    name_words: &[String],
+    ignore: Option<&dyn Fn(&str) -> bool>,
+) {
+    extend_metadata_slots_ignoring(slots, name_words, None, &[], ignore);
 }
 
 /// Stable Latin character n-grams for longer terms. CJK bi- and trigrams
@@ -243,7 +312,7 @@ fn canonical_word(word: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn hash_slices(parts: &[&[u8]]) -> u32 {
+pub(crate) fn hash_slices(parts: &[&[u8]]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
     for part in parts {
         for &byte in *part {
@@ -494,39 +563,84 @@ pub fn spam_scores_full_from_bytes(
     let doc_u_gen = u_gen * factor;
     let doc_u_bulk = u_bulk * factor;
 
-    let lead_gen = if lead_general > 0.0 && body_unigram_seq.len() > LEAD_WORDS {
-        lead_general
-            * lead_unigram_score_with(body_unigram_seq, doc_u_gen, |s| {
-                cb_gen[usize::from(packed_slots[(s as usize) & (SLOTS - 1)] & 0x0F)]
-            })
-    } else {
-        0.0
-    };
-    let lead_b = if lead_bulk > 0.0 && body_unigram_seq.len() > LEAD_WORDS {
-        lead_bulk
-            * lead_unigram_score_with(body_unigram_seq, doc_u_bulk, |s| {
-                cb_bulk[usize::from(packed_slots[(s as usize) & (SLOTS - 1)] >> 4)]
-            })
-    } else {
-        0.0
-    };
+    let (lead_gen, lead_b) =
+        if (lead_general > 0.0 || lead_bulk > 0.0) && body_unigram_seq.len() > LEAD_WORDS {
+            let mut seen = [u32::MAX; LEAD_WORDS];
+            let mut seen_len = 0usize;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            for &s in &body_unigram_seq[..LEAD_WORDS] {
+                if !seen[..seen_len].contains(&s) {
+                    seen[seen_len] = s;
+                    seen_len += 1;
+                    let packed = packed_slots[(s as usize) & (SLOTS - 1)];
+                    sum_g += cb_gen[usize::from(packed & 0x0F)];
+                    sum_b += cb_bulk[usize::from(packed >> 4)];
+                }
+            }
+            let inv = 1.0 / (seen_len.max(10) as f32).sqrt();
+            let lg = if lead_general > 0.0 {
+                lead_general * (sum_g * inv - doc_u_gen.max(2.4)).max(0.0)
+            } else {
+                0.0
+            };
+            let lb = if lead_bulk > 0.0 {
+                lead_bulk * (sum_b * inv - doc_u_bulk.max(2.4)).max(0.0)
+            } else {
+                0.0
+            };
+            (lg, lb)
+        } else {
+            (0.0, 0.0)
+        };
 
-    let burst_gen = if win_general > 0.0 && body_unigram_seq.len() > WINDOW_WORDS {
-        win_general
-            * window_burst_excess_with(body_unigram_seq, doc_u_gen, |s| {
-                cb_gen[usize::from(packed_slots[(s as usize) & (SLOTS - 1)] & 0x0F)]
-            })
-    } else {
-        0.0
-    };
-    let burst_bulk = if win_bulk > 0.0 && body_unigram_seq.len() > WINDOW_WORDS {
-        win_bulk
-            * window_burst_excess_with(body_unigram_seq, doc_u_bulk, |s| {
-                cb_bulk[usize::from(packed_slots[(s as usize) & (SLOTS - 1)] >> 4)]
-            })
-    } else {
-        0.0
-    };
+    let (burst_gen, burst_bulk) =
+        if (win_general > 0.0 || win_bulk > 0.0) && body_unigram_seq.len() > WINDOW_WORDS {
+            let inv_win = 1.0 / (WINDOW_WORDS as f32).sqrt();
+            let mut max_g = f32::NEG_INFINITY;
+            let mut max_b = f32::NEG_INFINITY;
+            let mut start = 0usize;
+            loop {
+                let end = (start + WINDOW_WORDS).min(body_unigram_seq.len());
+                let slice = &body_unigram_seq[end - WINDOW_WORDS..end];
+                let mut seen = [u32::MAX; WINDOW_WORDS];
+                let mut seen_len = 0usize;
+                let mut sum_g = 0.0f32;
+                let mut sum_b = 0.0f32;
+                for &s in slice {
+                    if !seen[..seen_len].contains(&s) {
+                        seen[seen_len] = s;
+                        seen_len += 1;
+                        let packed = packed_slots[(s as usize) & (SLOTS - 1)];
+                        sum_g += cb_gen[usize::from(packed & 0x0F)];
+                        sum_b += cb_bulk[usize::from(packed >> 4)];
+                    }
+                }
+                if sum_g > max_g {
+                    max_g = sum_g;
+                }
+                if sum_b > max_b {
+                    max_b = sum_b;
+                }
+                if end == body_unigram_seq.len() {
+                    break;
+                }
+                start += 4;
+            }
+            let bg = if win_general > 0.0 {
+                win_general * (max_g * inv_win - doc_u_gen.max(3.6)).max(0.0)
+            } else {
+                0.0
+            };
+            let bb = if win_bulk > 0.0 {
+                win_bulk * (max_b * inv_win - doc_u_bulk.max(3.6)).max(0.0)
+            } else {
+                0.0
+            };
+            (bg, bb)
+        } else {
+            (0.0, 0.0)
+        };
 
     let d_gen = dense_dot(table, DENSE_GENERAL_OFFSET, dense_mask);
     let d_bulk = dense_dot(table, DENSE_BULK_OFFSET, dense_mask);

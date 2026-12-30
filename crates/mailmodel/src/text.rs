@@ -24,7 +24,7 @@ impl<const N: usize> PhraseIndex<N> {
             }
         }
         let matcher = aho_corasick::AhoCorasickBuilder::new()
-            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
             .build(patterns)
             .expect("static phrase vocabulary");
         Self { matcher, bits }
@@ -243,6 +243,8 @@ pub struct TextFacts {
     pub archive_password_hint: bool,
     /// Body instructs the reader to scan a QR code with a phone for authenticator/2FA/account access.
     pub qr_auth_lure: bool,
+    /// Body contains explicit unsubscribe/opt-out prose (`unsubscribe`, `opt-out`, `退订`, `取消订阅`).
+    pub has_unsubscribe_prose: bool,
     /// Deduplicated canonical token strings for salted CRDT online learning.
     pub online_tokens: Vec<String>,
     /// Slots of the words in the table of spam wording.
@@ -288,14 +290,14 @@ pub(crate) fn analyze_for_scoring(
     facts.mixed_script_words =
         count_homograph_words(&clean_subj).saturating_add(count_homograph_words(&clean_body));
     facts.disguised_word = disguised_word(&clean_subj).or_else(|| disguised_word(&clean_body));
-    let norm_subj = collapse_spaced_single_cjk(clean_subj.to_lowercase());
+    let norm_subj = collapse_spaced_single_cjk(lowercase_fast(&clean_subj));
     drop(clean_subj);
-    let norm_body = collapse_spaced_single_cjk(clean_body.to_lowercase());
+    let norm_body = collapse_spaced_single_cjk(lowercase_fast(&clean_body));
     drop(clean_body);
 
     let subject_hits = TEXT_PHRASES.scan(&norm_subj, true);
     let body_hits = TEXT_PHRASES.scan(&norm_body, true);
-    let hits: [u128; 23] = std::array::from_fn(|i| subject_hits[i] | body_hits[i]);
+    let hits: [u128; 24] = std::array::from_fn(|i| subject_hits[i] | body_hits[i]);
     facts.urgency_hits = hits[0].count_ones() as u16;
     facts.credential_hits = hits[1].count_ones() as u16;
     facts.payment_hits = hits[2].count_ones() as u16;
@@ -328,6 +330,7 @@ pub(crate) fn analyze_for_scoring(
         archive,
         qr,
         auth,
+        unsub_prose,
     ] = hits.map(|n| n != 0);
     facts.off_platform_contact = off_platform;
     facts.crypto_demand = coin && demand;
@@ -340,6 +343,7 @@ pub(crate) fn analyze_for_scoring(
         || (loan && loan_terms);
     facts.archive_password_hint = archive;
     facts.qr_auth_lure = qr && auth;
+    facts.has_unsubscribe_prose = unsub_prose;
 
     use crate::prior::{body_unigram_slots_ignoring, word_slots_ignoring};
     let subject_words = tokenize_section(&norm_subj, 48);
@@ -348,6 +352,13 @@ pub(crate) fn analyze_for_scoring(
         // Preserve the classifier's independent UTF-8 prefix boundary for long mail.
         *out = if body.len() <= crate::category::CATEGORY_BODY_BYTES {
             crate::category::slots_from_words(&subject_words, &body_words, local, ignore)
+        } else if body.is_ascii() {
+            crate::category::slots_from_words(
+                &subject_words,
+                &tokenize_section(&norm_body[..crate::category::CATEGORY_BODY_BYTES], 512),
+                local,
+                ignore,
+            )
         } else {
             let prefix = truncate_utf8(body, crate::category::CATEGORY_BODY_BYTES);
             let norm = collapse_spaced_single_cjk(normalize(prefix).to_lowercase());
@@ -508,39 +519,38 @@ fn collect_subwords<'a>(chunk: &'a str, max_words: usize, out: &mut Vec<Cow<'a, 
     }
 }
 
+static URL_PREFIXES: LazyLock<aho_corasick::AhoCorasick> = LazyLock::new(|| {
+    aho_corasick::AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(["https://", "http://", "www."])
+        .expect("static URL prefixes")
+});
+
 /// Every HTTP(S) and `www.` address written out in `text`, in order.
 pub(crate) fn extract_urls(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
-    while let Some(skip) = bytes[i..]
-        .iter()
-        .position(|b| matches!(b, b'h' | b'H' | b'w' | b'W'))
-    {
-        i += skip;
-        let rest = &text[i..];
-        let prev_byte = (i > 0).then(|| bytes[i - 1]);
-        let prefix_len = if (starts_ignore_case(rest, "https://")
-            || starts_ignore_case(rest, "http://"))
-            && !prev_byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            if starts_ignore_case(rest, "https://") {
-                8
-            } else {
-                7
-            }
-        } else if starts_ignore_case(rest, "www.")
-            && !prev_byte.is_some_and(|b| {
+    while i < bytes.len() {
+        let Some(m) = URL_PREFIXES.find(&bytes[i..]) else {
+            break;
+        };
+        let start = i + m.start();
+        let prefix_len = m.end() - m.start();
+        let prev_byte = (start > 0).then(|| bytes[start - 1]);
+        let valid_boundary = if prefix_len >= 7 {
+            !prev_byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-')
+        } else {
+            !prev_byte.is_some_and(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'/' | b'@')
             })
-        {
-            4
-        } else {
-            i += 1;
-            continue;
         };
+        if !valid_boundary {
+            i = start + 1;
+            continue;
+        }
 
-        let after_prefix = i + prefix_len;
+        let after_prefix = start + prefix_len;
         let mut in_ipv6 = prefix_len >= 7 && bytes.get(after_prefix) == Some(&b'[');
         let non_cjk_host = text[after_prefix..]
             .chars()
@@ -564,9 +574,12 @@ pub(crate) fn extract_urls(text: &str) -> Vec<String> {
             end = pos + ch.len_utf8();
         }
 
-        let candidate = text[i..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        let candidate = text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
         if is_url_token(candidate) {
             out.push(candidate.to_owned());
+            if out.len() >= 2_048 {
+                break;
+            }
         }
         i = end.max(after_prefix);
     }
@@ -646,7 +659,7 @@ fn has_word_prefix(haystack_lower: &str, phrase: &str) -> bool {
     })
 }
 
-static TEXT_PHRASES: LazyLock<PhraseIndex<23>> = LazyLock::new(|| {
+static TEXT_PHRASES: LazyLock<PhraseIndex<24>> = LazyLock::new(|| {
     PhraseIndex::new([
         URGENCY_PHRASES,
         CREDENTIAL_PHRASES,
@@ -806,6 +819,8 @@ static TEXT_PHRASES: LazyLock<PhraseIndex<23>> = LazyLock::new(|| {
             "验证器",
             "账号权限",
         ],
+        // unsubscribe_prose
+        &["unsubscribe", "opt-out", "opt out", "退订", "取消订阅"],
     ])
 });
 
@@ -813,6 +828,9 @@ static TEXT_PHRASES: LazyLock<PhraseIndex<23>> = LazyLock::new(|| {
 /// as Latin ones (`pаypal`). A Latin stem with a Cyrillic ending (`PDFку`), a compound (`СмартTV`) and a
 /// Greek symbol (`TNFα`) are ordinary writing.
 pub(crate) fn count_homograph_words(text: &str) -> u16 {
+    if text.is_ascii() {
+        return 0;
+    }
     text.split(|c: char| !c.is_alphabetic())
         .filter(|word| !word.is_ascii() && is_homograph(word))
         .count()
@@ -843,8 +861,17 @@ fn is_homograph(word: &str) -> bool {
 
 /// The first word of `text` that swaps a letter for its lookalike to get past filters.
 pub(crate) fn disguised_word(text: &str) -> Option<String> {
+    // Fast pre-check: `is_disguised` only ever matches ASCII words containing `'I'` or a digit.
+    if !text.bytes().any(|b| b == b'I' || b.is_ascii_digit()) {
+        return None;
+    }
     text.split_whitespace()
-        .filter(|chunk| !chunk.contains("://") && !chunk.contains("www.") && !chunk.contains('@'))
+        .filter(|chunk| {
+            chunk.bytes().any(|b| b == b'I' || b.is_ascii_digit())
+                && !chunk.contains("://")
+                && !chunk.contains("www.")
+                && !chunk.contains('@')
+        })
         .flat_map(|chunk| chunk.split(|c: char| !c.is_alphanumeric() || is_cjk_char(c)))
         .find(|word| is_disguised(word))
         .map(str::to_owned)
@@ -935,22 +962,32 @@ pub(crate) fn is_cjk_char(ch: char) -> bool {
     )
 }
 
-pub(crate) fn normalize(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_owned();
+pub(crate) fn lowercase_fast(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
     }
-    ComposingNormalizerBorrowed::new_nfkc()
-        .normalize(text)
-        .chars()
-        .filter(|c| !is_invisible_char(*c))
-        .collect()
 }
 
-fn starts_ignore_case(s: &str, prefix: &str) -> bool {
+pub(crate) fn normalize(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        ComposingNormalizerBorrowed::new_nfkc()
+            .normalize(text)
+            .chars()
+            .filter(|c| !is_invisible_char(*c))
+            .collect(),
+    )
+}
+
+pub(crate) fn starts_ignore_case(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }

@@ -382,8 +382,17 @@ pub struct ParsedSender {
 
 /// Parse an RFC 5322 sender header (`"Display Name" <user@domain>` or `user@domain`).
 pub fn parse_sender(raw: &str) -> ParsedSender {
-    let bounded: String = raw.chars().filter(|c| !c.is_control()).take(500).collect();
-    let trimmed = bounded.trim();
+    let bounded_owned;
+    let trimmed = if raw.len() <= 500 && !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        raw.trim()
+    } else {
+        bounded_owned = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(500)
+            .collect::<String>();
+        bounded_owned.trim()
+    };
 
     let (raw_display, candidate_addr) = if let (Some(lt), Some(gt)) =
         (trimmed.rfind('<'), trimmed.rfind('>'))
@@ -408,7 +417,7 @@ pub fn parse_sender(raw: &str) -> ParsedSender {
     let registrable = if domain.is_empty() {
         String::new()
     } else {
-        registrable_domain(&domain)
+        registrable_domain_lower(&domain).into_owned()
     };
 
     ParsedSender {
@@ -452,13 +461,34 @@ fn extract_first_email_token(text: &str) -> Option<&str> {
 }
 
 /// The host as a browser resolves it: percent-decoded, IDNA-mapped and lowercase ASCII.
-fn clean_host(raw: &str) -> Option<String> {
+pub(crate) fn clean_host(raw: &str) -> Option<String> {
     let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
     if let Some(literal) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return literal
             .parse::<std::net::Ipv6Addr>()
             .ok()
             .map(|ip| format!("[{ip}]"));
+    }
+    // Fast path for plain ASCII domains without percent-encoding or punycode/double-hyphens.
+    if raw.is_ascii() && !raw.contains('%') && !raw.contains("--") {
+        let host = raw.trim_end_matches(['.', ',', ';', ':', ')', ']', '>']);
+        if !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            return Some(host.to_ascii_lowercase());
+        }
     }
     let mapped = idna::domain_to_ascii(&percent_decode(raw)).ok()?;
     let host = mapped.trim_end_matches(['.', ',', ';', ':', ')', ']', '>']);
@@ -491,35 +521,79 @@ pub(crate) fn percent_decode(raw: &str) -> std::borrow::Cow<'_, str> {
 
 /// Extract the registrable organizational or multi-tenant domain from a lowercase host.
 pub fn registrable_domain(host: &str) -> String {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let h = h.strip_prefix("www.").unwrap_or(&h);
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        registrable_domain_lower(&trimmed.to_ascii_lowercase()).into_owned()
+    } else {
+        registrable_domain_lower(trimmed).into_owned()
+    }
+}
+
+/// Zero-allocation registrable domain extractor for an already-lowercase, dot-trimmed host.
+pub(crate) fn registrable_domain_lower(h: &str) -> std::borrow::Cow<'_, str> {
+    let h = h.strip_prefix("www.").unwrap_or(h);
     if h.is_empty() || is_ip_literal(h) {
-        return h.to_owned();
+        return std::borrow::Cow::Borrowed(h);
     }
 
     for &cloud in MULTI_TENANT_CLOUD_SUFFIXES {
         if h == cloud {
-            return h.to_owned();
+            return std::borrow::Cow::Borrowed(h);
         }
         if let Some(prefix) = h.strip_suffix(cloud)
             && let Some(without_dot) = prefix.strip_suffix('.')
-            && let Some(tenant) = without_dot.rsplit('.').next()
-            && !tenant.is_empty()
+            && !without_dot.is_empty()
         {
-            return format!("{tenant}.{cloud}");
+            // Keep S3 virtual-hosted buckets (`bucket.s3.region.amazonaws.com`) separated by bucket
+            // rather than collapsing distinct buckets onto the AWS region label.
+            if cloud == "amazonaws.com"
+                && let Some(bucket) = without_dot.split('.').next()
+                && !bucket.is_empty()
+                && without_dot
+                    .split('.')
+                    .skip(1)
+                    .any(|label| label == "s3" || label.starts_with("s3-"))
+            {
+                return std::borrow::Cow::Borrowed(h);
+            }
+            if let Some(tenant) = without_dot.rsplit('.').next()
+                && !tenant.is_empty()
+            {
+                return std::borrow::Cow::Owned(format!("{tenant}.{cloud}"));
+            }
         }
+    }
+
+    if !h.contains("..") && !h.starts_with('.') {
+        // Fast slice path without allocating a Vec<&str> or joining strings.
+        let mut dots = h.rmatch_indices('.');
+        let Some((d1, _)) = dots.next() else {
+            return std::borrow::Cow::Borrowed(h);
+        };
+        let Some((d2, _)) = dots.next() else {
+            return std::borrow::Cow::Borrowed(h);
+        };
+        let tld = &h[d1 + 1..];
+        let sld = &h[d2 + 1..d1];
+        if tld.len() == 2 && SLD_REGISTRY_LABELS.binary_search(&sld).is_ok() {
+            return match dots.next() {
+                Some((d3, _)) => std::borrow::Cow::Borrowed(&h[d3 + 1..]),
+                None => std::borrow::Cow::Borrowed(h),
+            };
+        }
+        return std::borrow::Cow::Borrowed(&h[d2 + 1..]);
     }
 
     let parts: Vec<&str> = h.split('.').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 2 {
-        return parts.join(".");
+        return std::borrow::Cow::Owned(parts.join("."));
     }
     let tld = parts[parts.len() - 1];
     let sld = parts[parts.len() - 2];
     if tld.len() == 2 && SLD_REGISTRY_LABELS.binary_search(&sld).is_ok() {
-        parts[parts.len() - 3..].join(".")
+        std::borrow::Cow::Owned(parts[parts.len() - 3..].join("."))
     } else {
-        parts[parts.len() - 2..].join(".")
+        std::borrow::Cow::Owned(parts[parts.len() - 2..].join("."))
     }
 }
 
@@ -543,10 +617,17 @@ pub(crate) fn is_country_site(registrable: &str, name: &str) -> bool {
 
 /// True if `domain` (or its registrable parent) is a known public freemail provider.
 pub fn is_freemail_domain(domain: &str) -> bool {
-    let lower = domain.to_ascii_lowercase();
-    let reg = registrable_domain(&lower);
-    FREEMAIL_DOMAINS.binary_search(&reg.as_str()).is_ok()
-        || FREEMAIL_DOMAINS.binary_search(&lower.as_str()).is_ok()
+    let trimmed = domain.trim().trim_end_matches('.');
+    let lower: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    if FREEMAIL_DOMAINS.binary_search(&lower.as_ref()).is_ok() {
+        return true;
+    }
+    let reg = registrable_domain_lower(&lower);
+    reg.as_ref() != lower.as_ref() && FREEMAIL_DOMAINS.binary_search(&reg.as_ref()).is_ok()
 }
 
 /// True if `domain` itself is an exact public consumer freemail host (excludes corporate subdomains
@@ -607,6 +688,20 @@ pub fn is_cheap_promo_gtld(host: &str) -> bool {
     CHEAP_PROMO_GTLDS.binary_search(&tld).is_ok()
 }
 
+/// True if `host` is a bare public/multi-tenant suffix (`com`, `co.uk`, `pages.dev`) that must
+/// never be added as a domain-wide trust wildcard.
+pub(crate) fn is_bare_public_suffix(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || !h.contains('.') {
+        return true;
+    }
+    if MULTI_TENANT_CLOUD_SUFFIXES.contains(&h.as_str()) {
+        return true;
+    }
+    let parts: Vec<&str> = h.split('.').filter(|p| !p.is_empty()).collect();
+    parts.len() == 2 && parts[1].len() == 2 && SLD_REGISTRY_LABELS.binary_search(&parts[0]).is_ok()
+}
+
 /// True if a browser reads `host` as an IP address: a bracketed IPv6 literal, or any name whose
 /// last label is a decimal or `0x` number (`192.0.2.7`, `192.519`, `3221225991`, `0xc0000207`).
 pub fn is_ip_literal(host: &str) -> bool {
@@ -616,7 +711,7 @@ pub fn is_ip_literal(host: &str) -> bool {
     }
     let last = host.rsplit('.').next().unwrap_or_default();
     match last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
-        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        Some(hex) => !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
         None => !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()),
     }
 }

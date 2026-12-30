@@ -19,6 +19,7 @@ use crate::types::{
     PhishingAssessment, RiskLevel,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 const EXECUTABLE_OR_MACRO_EXTS: &[&str] = &[
     "apk", "app", "bat", "cab", "cmd", "com", "cpl", "dll", "dmg", "docm", "dotm", "exe", "hta",
@@ -83,6 +84,8 @@ pub struct LinkSummary {
     pub has_b64_or_php_tracker: bool,
 }
 
+const MAX_LINKS_INSPECTED: usize = 2_048;
+
 pub(crate) fn distinct_links<'a>(
     html: Option<&'a HtmlFacts>,
     text: &'a TextFacts,
@@ -99,6 +102,7 @@ pub(crate) fn distinct_links<'a>(
         .chain(&text.text_urls)
         .map(String::as_str)
         .filter(move |&url| seen.insert(url))
+        .take(MAX_LINKS_INSPECTED)
         .filter_map(|url| link_destination(url).map(|(link, dest)| (url, link, dest)))
 }
 
@@ -121,14 +125,37 @@ pub fn summarize_links(
         ""
     };
     let anchors = html.map_or(&[][..], |html| &html.anchors);
+    // Parse anchor hrefs at most once and share with both mismatch checking and link aggregation.
+    let mut parsed_cache: HashMap<&str, Option<(ParsedUrl, std::borrow::Cow<'_, str>)>> =
+        HashMap::with_capacity(anchors.len().min(MAX_LINKS_INSPECTED));
     let mut out = LinkSummary {
-        first_mismatch: broken_promise(anchors, author),
+        first_mismatch: broken_promise(anchors, author, &mut parsed_cache),
         ..LinkSummary::default()
     };
 
     let mut domains = HashSet::new();
     let sender_look = DomainLook::new(&sender.registrable);
-    for (url, link, destination) in distinct_links(html, text) {
+    let mut seen_urls = HashSet::new();
+    let all_urls = html
+        .into_iter()
+        .flat_map(|h| {
+            h.anchors
+                .iter()
+                .map(|a| &a.href)
+                .chain(&h.form_actions)
+                .chain(&h.meta_refresh_urls)
+        })
+        .chain(&text.text_urls)
+        .map(String::as_str)
+        .filter(move |&url| seen_urls.insert(url))
+        .take(MAX_LINKS_INSPECTED);
+    for url in all_urls {
+        let Some((link, destination)) = parsed_cache
+            .remove(url)
+            .unwrap_or_else(|| link_destination(url))
+        else {
+            continue;
+        };
         out.total_links += 1;
         let own = same_owner(&link.registrable, &sender.registrable);
         let low_url = url.to_ascii_lowercase();
@@ -205,12 +232,22 @@ fn carries_address(url: &str, address: &str) -> bool {
 
 /// The first link whose text promises one domain while it leads to another, as both domains. `author` is the
 /// domain of the sender if that is proven, else empty.
-fn broken_promise(anchors: &[HtmlAnchor], author: &str) -> Option<(String, String)> {
+fn broken_promise<'a>(
+    anchors: &'a [HtmlAnchor],
+    author: &str,
+    cache: &mut HashMap<&'a str, Option<(ParsedUrl, std::borrow::Cow<'a, str>)>>,
+) -> Option<(String, String)> {
     let promises: Vec<(Vec<ParsedUrl>, ParsedUrl)> = anchors
         .iter()
+        .take(MAX_LINKS_INSPECTED)
         .filter_map(|anchor| {
             let claims = claimed_addresses(&anchor.label);
-            let target = (!claims.is_empty()).then(|| parse_link(&anchor.href))??;
+            if claims.is_empty() {
+                return None;
+            }
+            let href = anchor.href.as_str();
+            let entry = cache.entry(href).or_insert_with(|| link_destination(href));
+            let target = entry.as_ref()?.0.clone();
             Some((claims, target))
         })
         .collect();
@@ -350,15 +387,47 @@ fn claimed_addresses(label: &str) -> Vec<ParsedUrl> {
         .collect()
 }
 
+static OWNER_GROUP: LazyLock<HashMap<&'static str, u16>> = LazyLock::new(|| {
+    let mut map = HashMap::new();
+    for (idx, brand) in PROTECTED_BRANDS.iter().enumerate() {
+        for &dom in brand.domains {
+            if !dom.ends_with(".*") {
+                map.entry(dom).or_insert(idx as u16);
+            }
+        }
+    }
+    let base = PROTECTED_BRANDS.len() as u16;
+    for (idx, group) in SAME_OWNER.iter().enumerate() {
+        for &dom in *group {
+            map.entry(dom).or_insert(base + idx as u16);
+        }
+    }
+    map
+});
+
+static WILDCARD_BRAND_INDICES: LazyLock<Vec<usize>> = LazyLock::new(|| {
+    PROTECTED_BRANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.domains.iter().any(|d| d.ends_with(".*")))
+        .map(|(i, _)| i)
+        .collect()
+});
+
 /// True if both domains are the same or have the same known owner.
 fn same_owner(a: &str, b: &str) -> bool {
-    a == b
-        || PROTECTED_BRANDS
-            .iter()
-            .any(|brand| brand.owns(a) && brand.owns(b))
-        || SAME_OWNER
-            .iter()
-            .any(|domains| domains.contains(&a) && domains.contains(&b))
+    if a == b {
+        return true;
+    }
+    if let (Some(&ga), Some(&gb)) = (OWNER_GROUP.get(a), OWNER_GROUP.get(b))
+        && ga == gb
+    {
+        return true;
+    }
+    // Check only the few brands that own country-TLD wildcard patterns (`amazon.*`, `paypal.*`, etc.).
+    WILDCARD_BRAND_INDICES
+        .iter()
+        .any(|&idx| PROTECTED_BRANDS[idx].owns(a) && PROTECTED_BRANDS[idx].owns(b))
 }
 
 // Multiple editorial links may share one click counter even without a
@@ -618,7 +687,7 @@ pub fn evaluate_phishing_rules(
             score += 45;
             reasons.push((
                 86,
-                GuardReason::new(GuardReasonCode::HtmlPasswordForm, [] as [&str; 0]),
+                GuardReason::new(GuardReasonCode::QrCodeAuthLure, [] as [&str; 0]),
             ));
         }
     }
@@ -783,6 +852,10 @@ pub fn evaluate_phishing_rules(
     }
     if msg.auth.outer_from_mismatch || msg.auth.resealed_forward {
         score = score.max(55);
+        reasons.push((
+            95,
+            GuardReason::new(GuardReasonCode::EnvelopeFromMismatch, [] as [&str; 0]),
+        ));
     }
 
     reasons.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -830,9 +903,7 @@ fn check_attachments(
             None
         };
 
-        let is_exec = EXECUTABLE_OR_MACRO_EXTS
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(ext));
+        let is_exec = EXECUTABLE_OR_MACRO_EXTS.binary_search(&ext).is_ok();
         let base_mime = att
             .content_type
             .split(';')
@@ -921,6 +992,7 @@ mod tests {
 
     #[test]
     fn attachment_tables_are_strictly_sorted() {
+        assert!(EXECUTABLE_OR_MACRO_EXTS.windows(2).all(|w| w[0] < w[1]));
         assert!(DECOY_INNER_EXTS.windows(2).all(|w| w[0] < w[1]));
         assert!(HTML_ATTACHMENT_EXTS.windows(2).all(|w| w[0] < w[1]));
         assert!(ARCHIVE_EXTS.windows(2).all(|w| w[0] < w[1]));

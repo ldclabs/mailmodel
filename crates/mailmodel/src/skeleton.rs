@@ -7,6 +7,7 @@ use crate::links::{
 };
 use crate::text::{is_cjk_char, normalize};
 use icu_normalizer::DecomposingNormalizerBorrowed;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -353,6 +354,27 @@ pub fn primary_domain_label(reg_domain: &str) -> &str {
 /// 3. Strip accents, hyphens and zero-width characters;
 /// 4. Fold Cyrillic/Greek/Latin visual confusables (`0->o`, `1/i/I->l`, `rn->m`, `vv->w`, `cl->d`).
 pub fn visual_skeleton(raw_label: &str) -> String {
+    // Fast path for plain ASCII labels without Punycode (`xn--`): IDNA and NFKD are no-ops.
+    if raw_label.is_ascii()
+        && !raw_label
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"xn--"))
+    {
+        let mut mapped = String::with_capacity(raw_label.len());
+        for b in raw_label.bytes() {
+            if matches!(b, b'-' | b'_' | b'.') {
+                continue;
+            }
+            let c = match b.to_ascii_lowercase() {
+                b'0' => 'o',
+                b'1' | b'i' | b'l' | b'|' => 'l',
+                other => other as char,
+            };
+            mapped.push(c);
+        }
+        return collapse_multichar_confusables(&mapped);
+    }
     let (decoded, _) = idna::domain_to_unicode(raw_label);
     let nfkd = DecomposingNormalizerBorrowed::new_nfkd().normalize(&decoded);
     let mut mapped = String::with_capacity(nfkd.len());
@@ -544,6 +566,16 @@ impl DomainLook {
         &self.domain
     }
 
+    /// Precomputed visual skeleton of the primary domain label.
+    pub(crate) fn skeleton(&self) -> &str {
+        &self.skeleton
+    }
+
+    /// True if this domain is a well-known provider or brand domain that imitates nobody.
+    pub(crate) fn is_genuine(&self) -> bool {
+        self.genuine
+    }
+
     /// True if this domain could pass for `target`: the same name to the eye (`paypa1.com`), a slip of
     /// the keyboard away (`paypall.com`), or the name with a bait word attached (`acme-billing.com`).
     pub fn imitates(&self, target: &Self) -> bool {
@@ -558,14 +590,56 @@ impl DomainLook {
 
     /// The protected brand this domain could pass for (e.g. `metamask-sync.pages.dev`).
     pub fn imitated_brand(&self) -> Option<&'static str> {
+        if self.genuine {
+            return None;
+        }
         BRAND_NAMES
             .iter()
             .find(|(_, name)| self.imitates(name))
             .map(|(brand, _)| *brand)
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         primary_domain_label(&self.domain)
+    }
+}
+
+/// Enumerate candidate target base labels obtained by stripping one or more leading/trailing
+/// [`BAIT_AFFIXES`] (with or without hyphens) from `name`, enabling O(1) lookup against known labels.
+pub(crate) fn visit_bait_bases<'a>(name: &'a str, mut visit: impl FnMut(&'a str)) {
+    // Strip trailing bait affixes iteratively (`acme-billing-verify` -> `acme-billing` -> `acme`).
+    let mut right = name;
+    for _ in 0..4 {
+        let mut stripped = None;
+        for &affix in BAIT_AFFIXES {
+            if let Some(rest) = right.strip_suffix(affix) {
+                let base = rest.trim_end_matches('-');
+                if base.len() >= 4 {
+                    visit(base);
+                    stripped = Some(base);
+                    break;
+                }
+            }
+        }
+        let Some(next) = stripped else { break };
+        right = next;
+    }
+    // Strip leading bait affixes iteratively (`secure-verify-acme` -> `verify-acme` -> `acme`).
+    let mut left = name;
+    for _ in 0..4 {
+        let mut stripped = None;
+        for &affix in BAIT_AFFIXES {
+            if let Some(rest) = left.strip_prefix(affix) {
+                let base = rest.trim_start_matches('-');
+                if base.len() >= 4 {
+                    visit(base);
+                    stripped = Some(base);
+                    break;
+                }
+            }
+        }
+        let Some(next) = stripped else { break };
+        left = next;
     }
 }
 
@@ -575,7 +649,7 @@ pub fn is_lookalike_domain(candidate: &str, target: &str) -> bool {
 }
 
 /// True if `name` is `real` with nothing but bait words in front of or behind it.
-fn has_bait_affix(name: &str, real: &str) -> bool {
+pub(crate) fn has_bait_affix(name: &str, real: &str) -> bool {
     let is_bait = |rest: &str| {
         let rest = rest.trim_matches('-');
         !rest.is_empty()
@@ -589,7 +663,7 @@ fn has_bait_affix(name: &str, real: &str) -> bool {
 /// True if `name` is `real` with two neighbouring letters swapped or a letter doubled or halved. From
 /// eight letters on, any one different, extra or missing letter counts. Shorter names that close are
 /// too often other companies (`strike` and `stripe`, `finance` and `binance`).
-fn is_misspelled(name: &[u8], real: &[u8]) -> bool {
+pub(crate) fn is_misspelled(name: &[u8], real: &[u8]) -> bool {
     if real.len() < 5 {
         return false;
     }
@@ -609,9 +683,31 @@ fn is_misspelled(name: &[u8], real: &[u8]) -> bool {
     }
 }
 
+static BRAND_EXACT_DOMAINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    PROTECTED_BRANDS
+        .iter()
+        .flat_map(|b| b.domains.iter().copied())
+        .filter(|d| !d.ends_with(".*"))
+        .collect()
+});
+
+static BRAND_WILDCARD_PREFIXES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    PROTECTED_BRANDS
+        .iter()
+        .flat_map(|b| b.domains.iter().copied())
+        .filter_map(|d| d.strip_suffix(".*"))
+        .collect()
+});
+
 /// True if `registrable` belongs to a protected brand.
 pub fn is_brand_domain(registrable: &str) -> bool {
-    PROTECTED_BRANDS.iter().any(|brand| brand.owns(registrable))
+    if BRAND_EXACT_DOMAINS.contains(registrable) {
+        return true;
+    }
+    let label = primary_domain_label(registrable);
+    BRAND_WILDCARD_PREFIXES
+        .iter()
+        .any(|&prefix| label == prefix && is_country_site(registrable, prefix))
 }
 
 /// Check if a sender's display name or domain impersonates a protected brand without belonging

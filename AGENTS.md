@@ -5,8 +5,8 @@
 ## Architecture & Repository Layout
 
 - `crates/mailmodel`: Core Rust library (`mail_model`), containing:
-  - `prior.rs` + `spam_words.bin` (~256.4 KiB `DMG4` two-head 4-bit quantized model: `180,224` unigram slots + `49,152` adjacent bigram slots + `32,768` Top-8 cross-paragraph witness-pair slots + `2 × 32` collision-free document-level dense weights + 28-word lead excess + 24-word sliding-window burst excess + dual 16-entry `f32` codebooks).
-  - `category.rs` + `category_words.bin` (~48.1 KiB `MMC1` 6-way Gmail-style inbox category model: `Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`).
+  - `prior.rs` + `spam_words.bin` (~256.4 KiB `DMG5` two-head 4-bit quantized model: `180,224` unigram slots + `49,152` adjacent bigram slots + `32,768` Top-8 cross-paragraph witness-pair slots + `2 × 32` collision-free document-level dense weights + 28-word lead excess + 24-word sliding-window burst excess + dual 16-entry `f32` codebooks).
+  - `category.rs` + `category_words.bin` (~48.1 KiB `MMC2` 6-way Gmail-style inbox category model: `Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`).
   - `rules.rs`, `links.rs`, `skeleton.rs`, `text.rs`, `identity.rs`: Deterministic anti-phishing, UTS #39 confusable domain skeleton, rewritten tracking-URL unwrapping, password-locked archive and QR-code 2FA lure checks, and multilingual evasion normalization.
   - `html.rs`: Single-pass HTML5 sanitizer and visible-text / hidden-element extractor.
   - `policy.rs`: Three-track policy (`PhishingAssessment` + `SpamAssessment` + `CategoryAssessment`) and domain-self-consistent transactional guardrail (`is_domain_self_consistent_transactional`).

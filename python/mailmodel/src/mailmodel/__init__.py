@@ -29,7 +29,7 @@ __all__ = [
 ]
 
 VERDICT_VERSION = 1
-ENGINE_REV = 6
+ENGINE_REV = 7
 
 MailCategory = Literal[
     "primary",
@@ -230,13 +230,20 @@ def has_phishing_warning(verdict: Mapping[str, Any]) -> bool:
     return level in ("medium", "high") and verdict.get("user_verdict") != "not_spam"
 
 
+def _merge_message_kwargs(
+    message: Mapping[str, Any] | None, kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    data: dict[str, Any] = dict(message) if message is not None else {}
+    if "from_" in kwargs:
+        kwargs["from"] = kwargs.pop("from_")
+    data.update(kwargs)
+    return data
+
+
 def score(message: Mapping[str, Any] | None = None, **kwargs: Any) -> GuardVerdict:
     """Score a structured email dictionary (or keyword arguments) statelessly."""
     lib = _Lib.get()
-    payload_dict: dict[str, Any] = dict(message) if message is not None else {}
-    if "from_" in kwargs:
-        kwargs["from"] = kwargs.pop("from_")
-    payload_dict.update(kwargs)
+    payload_dict = _merge_message_kwargs(message, kwargs)
     raw = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
     return _read_buf(lib, lib.mailmodel_score_json(raw, len(raw)))
 
@@ -270,10 +277,7 @@ def classify_category(
 ) -> CategoryAssessment:
     """Classify a structured email into one of the 6 Gmail-style inbox categories."""
     lib = _Lib.get()
-    data = dict(message or {})
-    if "from_" in kwargs:
-        kwargs["from"] = kwargs.pop("from_")
-    data.update(kwargs)
+    data = _merge_message_kwargs(message, kwargs)
     raw = json.dumps(data, ensure_ascii=False).encode()
     return _read_buf(lib, lib.mailmodel_classify(raw, len(raw), None, 0, 0))
 
@@ -350,9 +354,17 @@ class Scorer:
         return _read_buf(self._lib, buf)
 
     def score(
-        self, message: Mapping[str, Any], *, message_id: str | None = None,
+        self,
+        message: Mapping[str, Any] | None = None,
+        *,
+        message_id: str | None = None,
+        **kwargs: Any,
     ) -> GuardVerdict:
-        return self._call("score", message=dict(message), message_id=message_id)
+        return self._call(
+            "score",
+            message=_merge_message_kwargs(message, kwargs),
+            message_id=message_id,
+        )
 
     def score_eml(
         self, raw_eml: bytes | bytearray | memoryview | str, *,
@@ -364,6 +376,31 @@ class Scorer:
             "trusted_senders": list(trusted_senders),
             "known_correspondents": list(known_correspondents),
         })
+
+    def classify_category(
+        self, message: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> CategoryAssessment:
+        """Classify a structured email using this scorer's pre-indexed contacts."""
+        return self._call("classify", message=_merge_message_kwargs(message, kwargs))
+
+    def classify_category_eml(
+        self,
+        raw_eml: bytes | bytearray | memoryview | str,
+        *,
+        default_auth: str = "none",
+        trusted_senders: Sequence[str] = (),
+        known_correspondents: Sequence[str] = (),
+    ) -> CategoryAssessment:
+        """Classify raw RFC 5322 `.eml` bytes using this scorer's pre-indexed contacts."""
+        return self._call(
+            "classify_eml",
+            _to_bytes(raw_eml),
+            options={
+                "default_auth": default_auth,
+                "trusted_senders": list(trusted_senders),
+                "known_correspondents": list(known_correspondents),
+            },
+        )
 
 
 class OnlineLearner(Scorer):

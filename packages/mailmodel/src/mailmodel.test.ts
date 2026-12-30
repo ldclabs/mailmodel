@@ -280,9 +280,17 @@ test("pre-indexed contacts produce the same verdicts on both input paths", () =>
   const input={from:"alex@example.org", subject:"Meeting", senderVerified:true};
   const scorer = new Scorer({knownCorrespondents});
   assert.deepEqual(scorer.score(input),score({...input,knownCorrespondents}));
+  assert.deepEqual(
+    scorer.classifyCategory(input),
+    classifyCategory({...input,knownCorrespondents})
+  );
   const raw="From: alex@example.org\r\nSubject: Meeting\r\n\r\nHello";
   assert.deepEqual(scorer.scoreEml(raw,{defaultAuth:"pass"}),
     scoreEml(raw,{defaultAuth:"pass",knownCorrespondents}));
+  assert.deepEqual(
+    scorer.classifyCategoryEml(raw,{defaultAuth:"pass"}),
+    classifyCategoryEml(raw,{defaultAuth:"pass",knownCorrespondents})
+  );
   assert.equal(scorer.scoreEml("").body_evaluated,false);
   scorer.close();
 });

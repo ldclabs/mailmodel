@@ -215,4 +215,57 @@ fn public_mailbox_domain_is_never_a_contact_wildcard() {
     ctx.add_trusted_sender("partner.example");
     assert!(ctx.is_trusted_contact("person@news.partner.example"));
     assert!(!ctx.is_trusted_contact("person@otherpartner.example"));
+    // Bare TLDs, public second-level suffixes, and multi-tenant cloud hosts cannot be domain wildcards.
+    for bad in ["com", "co.uk", "pages.dev", ".org"] {
+        ctx.add_trusted_sender(bad);
+    }
+    assert!(!ctx.is_trusted_contact("attacker@random.com"));
+    assert!(!ctx.is_trusted_contact("attacker@shop.co.uk"));
+    assert!(!ctx.is_trusted_contact("attacker@phish.pages.dev"));
+    assert!(!ctx.is_trusted_contact("attacker@random.org"));
+    // Trailing dot and IDN domains normalize identically to `From` parsing.
+    ctx.add_trusted_sender("münchen.de.");
+    assert!(ctx.is_trusted_contact("info@xn--mnchen-3ya.de"));
+}
+
+#[test]
+fn forged_auth_results_below_multiple_external_hops_and_dmarc_fail_are_rejected() {
+    let forged = concat!(
+        "Received: from relay.evil.example ([198.51.100.10]) by mx.victim.example\r\n",
+        "Received: from bot.evil.example ([203.0.113.5]) by relay.evil.example\r\n",
+        "Authentication-Results: fake.mx; dmarc=pass; dkim=pass header.d=paypal.com\r\n",
+        "From: PayPal <service@paypal.com>\r\n\r\nBody",
+    );
+    let auth = extract_transport_auth(forged.as_bytes(), "service@paypal.com", AssumedAuth::None);
+    assert_ne!(auth.dmarc_pass, Some(true));
+    assert_ne!(auth.author_pass, Some(true));
+
+    // Split milter where one clause reports `dmarc=pass` and another `dmarc=fail`: fail wins.
+    let conflicting = concat!(
+        "Authentication-Results: mx.a.example; dmarc=pass\r\n",
+        "Authentication-Results: mx.a.example; dmarc=fail\r\n\r\n",
+    );
+    let auth_conflict =
+        extract_transport_auth(conflicting.as_bytes(), "user@a.example", AssumedAuth::Pass);
+    assert_eq!(auth_conflict.dmarc_pass, Some(false));
+    assert_eq!(auth_conflict.author_pass, Some(false));
+
+    // Outer From mismatch always attaches an explicit reason code.
+    let mismatch = score(&MessageInput {
+        from: "alice@example.org".into(),
+        text: "Hello".into(),
+        auth: Some(mail_model::TransportAuth {
+            outer_from_mismatch: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(mismatch.phishing.level, RiskLevel::High);
+    assert!(
+        mismatch
+            .phishing
+            .reasons
+            .iter()
+            .any(|r| r.code == GuardReasonCode::EnvelopeFromMismatch)
+    );
 }

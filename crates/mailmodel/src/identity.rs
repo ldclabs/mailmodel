@@ -78,6 +78,9 @@ const ORGANIZATION_WORDS_CJK: &[&str] = &[
 /// The form of a person's full name to look it up by, whatever its word order, case and accents, or
 /// `None` for a first name alone or the name of an office. Lookalike letters count as the same.
 pub fn person_key(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return None;
+    }
     let name = normalize(name).to_lowercase();
     let words: Vec<&str> = name
         .split(|c: char| !c.is_alphabetic())

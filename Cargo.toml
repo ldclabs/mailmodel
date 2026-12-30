@@ -33,7 +33,7 @@ sha2 = { opt-level = 2 }
 debug = false
 lto = true
 strip = true
-opt-level = "s"
+opt-level = 3
 codegen-units = 1
 
 [profile.fast]

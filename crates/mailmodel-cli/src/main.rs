@@ -3,6 +3,7 @@
 mod eval;
 mod train;
 mod train_category;
+mod train_common;
 
 use std::error::Error;
 

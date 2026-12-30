@@ -9,7 +9,7 @@ use crate::sdk::{MessageInput, OwnedAttachment, TrustContext};
 use crate::types::{
     GuardReason, GuardReasonCode, GuardVerdict, MailCategory, RiskLevel, TransportAuth,
 };
-use mail_parser::{AddressList, HeaderName, MessageParser, PartKind, PartRole};
+use mail_parser::{AddressList, HeaderForm, HeaderName, MessageParser, PartKind, PartRole};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -192,7 +192,6 @@ fn with_parts<T>(
         .then(|| join_bodies(message.html_bodies()))
         .flatten();
 
-    let html_lower = std::cell::LazyCell::new(|| html_body.as_deref().map(str::to_ascii_lowercase));
     let attachments: Vec<OwnedAttachment> = message
         .root()
         .parts()
@@ -218,9 +217,9 @@ fn with_parts<T>(
                 .to_ascii_lowercase();
             let is_inline_cid = base_mime.starts_with("image/")
                 && !cid_clean.is_empty()
-                && html_lower
-                    .as_deref()
-                    .is_some_and(|h| h.contains(&format!("cid:{cid_clean}")));
+                && html_body.as_deref().is_some_and(|h| {
+                    contains_ignore_ascii_case(h.as_bytes(), b"cid:", cid_clean.as_bytes())
+                });
             OwnedAttachment {
                 filename,
                 content_type,
@@ -237,14 +236,13 @@ fn with_parts<T>(
         .filter(|s| !s.is_empty());
     let rcpt_to = ["delivered-to", "x-original-to"]
         .iter()
-        .find_map(|name| headers.first(name))
-        .or_else(|| to.first().map(String::as_str))
+        .filter_map(|name| headers.first(name))
+        .chain(to.first().map(String::as_str))
         .map(|v| parse_sender(v).address)
-        .filter(|s| !s.is_empty());
+        .find(|s| !s.is_empty());
 
     let auth = auth_from_headers(&headers, &from, default_auth);
 
-    drop(html_lower);
     let parsed = ParsedEml {
         message: MessageInput {
             subject,
@@ -343,11 +341,20 @@ fn auth_from_headers(headers: &RawHeaders<'_>, from: &str, assumed: AssumedAuth)
         };
     };
 
-    let dmarc = clauses
-        .iter()
-        .find_map(|part| part.strip_prefix("dmarc="))
-        .and_then(|s| s.split_whitespace().next())
-        .unwrap_or("none");
+    let mut dmarc_val: Option<&str> = None;
+    for part in &clauses {
+        if let Some(val) = part
+            .strip_prefix("dmarc=")
+            .and_then(|s| s.split_whitespace().next())
+        {
+            if val == "fail" {
+                dmarc_val = Some("fail");
+                break;
+            }
+            dmarc_val.get_or_insert(val);
+        }
+    }
+    let dmarc = dmarc_val.unwrap_or("none");
     let pass = dmarc == "pass";
     let fail = dmarc == "fail";
     let aligned = || {
@@ -534,11 +541,19 @@ impl<'a> RawHeaders<'a> {
 
 fn receiving_auth_clauses(headers: &RawHeaders<'_>) -> Option<Vec<String>> {
     let mut authserv: Option<String> = None;
+    let mut external_hops = 0usize;
     let mut clauses = Vec::new();
     for &(key, ref value) in &headers.0 {
         if key == "received" {
             if authserv.is_some() {
                 break;
+            }
+            let lower = value.to_ascii_lowercase();
+            if extract_bracketed_ip(&lower).is_some_and(|ip| !is_internal_hop_ip(ip)) {
+                external_hops += 1;
+                if external_hops >= 2 {
+                    break;
+                }
             }
             continue;
         }
@@ -647,6 +662,33 @@ fn join_bodies<'a>(parts: impl Iterator<Item = Cow<'a, str>>) -> Option<Cow<'a, 
         buf.push_str(&part);
         body
     })
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], prefix: &[u8], suffix: &[u8]) -> bool {
+    let total = prefix.len() + suffix.len();
+    if total == 0 || haystack.len() < total {
+        return false;
+    }
+    let first_lo = prefix[0].to_ascii_lowercase();
+    let first_hi = prefix[0].to_ascii_uppercase();
+    let limit = haystack.len() - total;
+    let mut i = 0;
+    while i <= limit {
+        let Some(rel) = haystack[i..=limit]
+            .iter()
+            .position(|&b| b == first_lo || b == first_hi)
+        else {
+            return false;
+        };
+        let at = i + rel;
+        if haystack[at..at + prefix.len()].eq_ignore_ascii_case(prefix)
+            && haystack[at + prefix.len()..at + total].eq_ignore_ascii_case(suffix)
+        {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -802,7 +844,8 @@ pub fn extract_takeout_category_label(raw: &[u8]) -> Option<MailCategory> {
         }
     };
     for val in RawHeaders::read(raw).named("x-gmail-labels") {
-        let decoded = decode_rfc2047_utf8(val);
+        let parsed = HeaderForm::Text.parse(val.as_bytes());
+        let decoded = parsed.value().as_text().unwrap_or(val);
         for raw_tag in decoded.split(',') {
             let tag = raw_tag.trim().trim_matches('"');
             let mapped = match tag {
@@ -836,101 +879,6 @@ pub fn extract_takeout_category_label(raw: &[u8]) -> Option<MailCategory> {
         }
     }
     best
-}
-
-fn decode_rfc2047_utf8(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    let mut last_was_encoded = false;
-    while let Some(start) = rest.find("=?") {
-        let prefix = &rest[..start];
-        if !(last_was_encoded && prefix.chars().all(char::is_whitespace)) {
-            out.push_str(prefix);
-        }
-        let after_q1 = &rest[start + 2..];
-        let Some(q2) = after_q1.find('?') else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let after_q2 = &after_q1[q2 + 1..];
-        let Some(q3) = after_q2.find('?') else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let encoding = &after_q2[..q3];
-        let after_q3 = &after_q2[q3 + 1..];
-        let Some(end) = after_q3.find("?=") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let payload = &after_q3[..end];
-        let bytes = if encoding.eq_ignore_ascii_case("b") {
-            decode_b64_simple(payload)
-        } else if encoding.eq_ignore_ascii_case("q") {
-            decode_q_simple(payload)
-        } else {
-            payload.as_bytes().to_vec()
-        };
-        out.push_str(&String::from_utf8_lossy(&bytes));
-        rest = &after_q3[end + 2..];
-        last_was_encoded = true;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn decode_q_simple(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'_' {
-            out.push(b' ');
-            i += 1;
-        } else if b[i] == b'='
-            && i + 2 < b.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn decode_b64_simple(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for &byte in s.as_bytes() {
-        let val = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn collect_files(folder: &Path, files: &mut Vec<std::path::PathBuf>) -> io::Result<()> {

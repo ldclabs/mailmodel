@@ -146,8 +146,25 @@ class MailModelTests(unittest.TestCase):
     def test_reusable_contacts(self) -> None:
         contacts = ["Alex Green <alex@example.org>"]
         msg = {"from": "alex@example.org", "subject": "Meeting", "sender_verified": True}
+        raw = b"From: alex@example.org\r\nSubject: Meeting\r\n\r\nHello"
         with mailmodel.Scorer(known_correspondents=contacts) as scorer:
             self.assertEqual(scorer.score(msg), mailmodel.score(msg, known_correspondents=contacts))
+            self.assertEqual(
+                scorer.score(from_="alex@example.org", subject="Meeting", sender_verified=True),
+                mailmodel.score(msg, known_correspondents=contacts),
+            )
+            self.assertEqual(
+                scorer.classify_category(msg),
+                mailmodel.classify_category(msg, known_correspondents=contacts),
+            )
+            self.assertEqual(
+                scorer.classify_category(from_="alex@example.org", subject="Meeting", sender_verified=True),
+                mailmodel.classify_category(msg, known_correspondents=contacts),
+            )
+            self.assertEqual(
+                scorer.classify_category_eml(raw, default_auth="pass"),
+                mailmodel.classify_category_eml(raw, default_auth="pass", known_correspondents=contacts),
+            )
             self.assertFalse(scorer.score_eml(b"")["body_evaluated"])
 
     def test_online_learner_crdt_commutativity(self) -> None:

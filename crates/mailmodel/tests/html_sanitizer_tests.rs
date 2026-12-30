@@ -251,3 +251,38 @@ fn facts_and_text_modes_share_the_complete_reader() {
         assert_eq!(full.facts.hidden_text_bytes, facts.hidden_text_bytes);
     }
 }
+
+#[test]
+fn unquoted_apostrophe_depth_limit_leading_zeros_and_cid_escaping_are_safe() {
+    // 1. Apostrophe inside unquoted attribute must not swallow subsequent phishing links.
+    let unquoted = r#"<div data=a'b><a href="http://192.0.2.7/login">https://www.paypal.com/signin</a><p>don't</p></div>"#;
+    let p1 = sanitize(unquoted, false);
+    assert_eq!(p1.facts.anchors.len(), 1);
+    assert_eq!(p1.facts.anchors[0].href, "http://192.0.2.7/login");
+    assert_eq!(p1.facts.anchors[0].label, "https://www.paypal.com/signin");
+
+    // 2. Deeply nested `<div>` wrappers (depth >= 64) without an outer `<a>` must still record anchors
+    //    and separate adjacent block words.
+    let deep = format!(
+        r#"{}<p>verify</p><p>your</p><a href="http://192.0.2.7/login">https://paypal.com</a>"#,
+        "<div>".repeat(70)
+    );
+    let p2 = sanitize(&deep, false);
+    assert_eq!(p2.facts.anchors.len(), 1);
+    assert_eq!(p2.facts.anchors[0].href, "http://192.0.2.7/login");
+    assert!(p2.facts.visible_text.contains("verify\nyour"));
+
+    // 3. Leading-zero numeric HTML entities decode per HTML5.
+    let entities = r#"<a href="https://evil.example">https&#0000000058;//paypal.com</a>"#;
+    let p3 = sanitize(entities, false);
+    assert_eq!(p3.facts.anchors[0].label, "https://paypal.com");
+
+    // 4. `cid:` callback URLs are attribute-escaped in emitted HTML.
+    let cid_page = read_html(
+        r#"<img src="cid:logo" alt="logo">"#,
+        || false,
+        |_| Some(r#"data:image/png;x=" onerror="alert(1)"#.into()),
+    );
+    assert!(!cid_page.html.contains(r#"" onerror=""#));
+    assert!(cid_page.html.contains("&quot;"));
+}

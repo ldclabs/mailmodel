@@ -1509,7 +1509,7 @@ fn locked_archives_quishing_and_edge_reputation_catch_modern_evasion() {
     };
     let v_quish = evaluate(&quish, &EmptyOracle, None, None);
     assert_eq!(v_quish.phishing.level, RiskLevel::High);
-    assert!(reason(&quish, &EmptyOracle, GuardReasonCode::HtmlPasswordForm).is_some());
+    assert!(reason(&quish, &EmptyOracle, GuardReasonCode::QrCodeAuthLure).is_some());
 
     // 3. L3 `dmsg-mx` newly-registered domain (< 14 days) and URI-DNSBL revocations.
     let nrd_lure = GuardMessage {

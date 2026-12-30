@@ -8,15 +8,19 @@
 //!     --ignore bruce,untroubled --out crates/mailmodel/src/spam_words.bin
 //! ```
 
+use crate::train_common::{
+    AdaWeight as Weight, normalize_subject_digits, parse_ignored_words, read_parallel, shuffle,
+};
 use mail_model::{
-    AssumedAuth, each_message, parse_eml,
+    AssumedAuth, parse_eml,
     policy::{extract_message_ignoring, visible_body},
     prior::{
         CODEBOOK_LEN, DENSE_LEN, LEAD_WORDS, MAX_BODY_PAIR_WORDS, MAX_WITNESS_PAIRS, SLOTS,
         TABLE_BYTES, TABLE_HEADER, TABLE_MAGIC, TOP_WITNESSES, UNIGRAM_SLOTS, WINDOW_WORDS,
-        bigram_slot_end, lead_unigram_score_with, length_factor, meta_slot, pair_slot,
-        says_something, select_top_witnesses_with, slot, unigram_slot_count,
-        window_burst_excess_with, witness_length_factor, witness_pair_slot, witness_slots,
+        bigram_slot_end, extract_url_path_words, lead_unigram_score_with, length_factor, meta_slot,
+        pair_slot, says_something, select_top_witnesses_with, sender_local_role, slot,
+        unigram_slot_count, window_burst_excess_with, witness_length_factor, witness_pair_slot,
+        witness_slots,
     },
     text::{extract_display_name_words, tokenize_for_prior},
 };
@@ -24,12 +28,11 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     path::PathBuf,
-    sync::Mutex,
 };
 
 const DEFAULT_PASSES: usize = 8;
 const RESIDUAL_INTERACTION_PASSES: usize = 6;
-const UNIGRAM_CD_PASSES: usize = 2;
+const UNIGRAM_CD_PASSES: usize = 3;
 const INTERACTION_CD_PASSES: usize = 2;
 const POST_QUANT_CALIBRATION_PASSES: usize = 3;
 const LEARNING_RATE: f32 = 0.15;
@@ -56,8 +59,8 @@ const UBIQUITOUS_SPAM_DOMS: u32 = 25;
 const UBIQUITOUS_SPAM_MSGS: u32 = 40;
 const UBIQUITOUS_NEG_FLOOR: f32 = -0.28;
 const LARGE_SOURCE: f32 = 1_000.0;
-const READERS: usize = 5;
 const LLOYD_ITERS: usize = 24;
+const WEIGHT_NEW: Weight = Weight::new(1e-6);
 
 /// Asymmetric false-positive tail penalty and Bayesian Gaussian prior + AdaGrad anchor used by
 /// discrete coordinate descent (`Stage A` & `Stage B`), preventing rare `0-ham` tokens from jumping
@@ -98,42 +101,6 @@ struct Sample {
     body_unigram_seq: Vec<u32>,
     exact_features: Vec<(u64, u32, FeatureKind)>,
     weight: f32,
-}
-
-#[derive(Clone, Copy)]
-struct Weight {
-    value: f32,
-    squares: f32,
-}
-
-impl Weight {
-    const NEW: Self = Self {
-        value: 0.0,
-        squares: 1e-6,
-    };
-
-    fn learn_with_lr(&mut self, gradient: f32, lr: f32) {
-        self.squares += gradient * gradient;
-        self.value -= lr / self.squares.sqrt() * gradient;
-    }
-
-    fn learn(&mut self, gradient: f32) {
-        self.learn_with_lr(gradient, LEARNING_RATE);
-    }
-
-    fn learn_l1(&mut self, gradient: f32, lr: f32, l1: f32) {
-        self.squares += gradient * gradient;
-        let step = lr / self.squares.sqrt();
-        let next = self.value - step * gradient;
-        let thresh = step * l1;
-        self.value = if next > thresh {
-            next - thresh
-        } else if next < -thresh {
-            next + thresh
-        } else {
-            0.0
-        };
-    }
 }
 
 struct TrainConfig {
@@ -193,19 +160,7 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
                 let source = sources.last_mut().ok_or("--weight follows a source")?;
                 source.weight = value.parse()?;
             }
-            "--ignore" => {
-                for word in value.split(',') {
-                    let clean = word.trim().to_lowercase();
-                    if !clean.is_empty() {
-                        ignored_words.insert(clean.clone());
-                        for part in clean.split('.') {
-                            if !part.is_empty() {
-                                ignored_words.insert(part.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
+            "--ignore" => parse_ignored_words(&value, &mut ignored_words),
             "--passes" => cfg.passes = value.parse()?,
             "--decay" => cfg.decay = value.parse()?,
             "--l1" => cfg.l1 = value.parse()?,
@@ -347,34 +302,11 @@ fn read(
     sources: &[Source],
     ignored_words: &HashSet<String>,
 ) -> Result<Vec<Sample>, Box<dyn Error>> {
-    let next = Mutex::new(sources.iter().enumerate());
-    let found: Vec<Result<Vec<Sample>, String>> = sources.iter().map(|_| Ok(Vec::new())).collect();
-    let found = Mutex::new(found);
-    std::thread::scope(|scope| {
-        for _ in 0..READERS {
-            scope.spawn(|| {
-                loop {
-                    let Some((index, source)) = next.lock().unwrap().next() else {
-                        return;
-                    };
-                    let mut samples = Vec::new();
-                    let done = each_message(&source.path, &mut |_, raw| {
-                        samples.push(sample(index, source.spam, raw, ignored_words));
-                    });
-                    found.lock().unwrap()[index] = done
-                        .map(|()| samples)
-                        .map_err(|error| format!("{}: {error}", source.path.display()));
-                }
-            });
-        }
-    });
-    let mut samples = Vec::new();
-    for (found, source) in found.into_inner()?.into_iter().zip(sources) {
-        let found: Vec<Sample> = found?;
-        println!("{}: {}", source.path.display(), found.len());
-        samples.extend(found);
-    }
-    Ok(samples)
+    read_parallel(
+        sources,
+        |s| s.path.as_path(),
+        |index, source, raw| Some(sample(index, source.spam, raw, ignored_words)),
+    )
 }
 
 fn sample(source: usize, spam: bool, raw: &[u8], ignored_words: &HashSet<String>) -> Sample {
@@ -385,8 +317,21 @@ fn sample(source: usize, spam: bool, raw: &[u8], ignored_words: &HashSet<String>
 
     let visible_body = visible_body(facts.html.as_ref(), &mail.text);
     let name_words = extract_display_name_words(&facts.sender.display_name);
-    let exact_features =
-        collect_exact_features(&mail.subject, &visible_body, &name_words, ignored_words);
+    let url_path_words = extract_url_path_words(
+        facts
+            .html
+            .iter()
+            .flat_map(|h| h.anchors.iter().map(|a| a.href.as_str()))
+            .chain(facts.text.text_urls.iter().map(String::as_str)),
+    );
+    let exact_features = collect_exact_features(
+        &mail.subject,
+        &visible_body,
+        &name_words,
+        sender_local_role(&facts.sender.local),
+        &url_path_words,
+        ignored_words,
+    );
 
     let mut slots = facts.text.word_slots;
     slots.shrink_to_fit();
@@ -397,17 +342,7 @@ fn sample(source: usize, spam: bool, raw: &[u8], ignored_words: &HashSet<String>
     words.push('\n');
     words.push_str(&visible_body.to_lowercase());
 
-    let subject_norm: String = mail
-        .subject
-        .chars()
-        .map(|c| {
-            if c.is_numeric() {
-                '0'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect();
+    let subject_norm = normalize_subject_digits(&mail.subject);
     let domain_key = if !facts.sender.registrable.is_empty()
         && !mail_model::links::is_freemail_domain(&facts.sender.registrable)
     {
@@ -444,6 +379,8 @@ fn collect_exact_features(
     subject: &str,
     visible_body: &str,
     name_words: &[String],
+    local_role: Option<&str>,
+    url_path_words: &[String],
     ignored_words: &HashSet<String>,
 ) -> Vec<(u64, u32, FeatureKind)> {
     let (raw_subj, raw_body) = tokenize_for_prior(subject, visible_body);
@@ -523,6 +460,23 @@ fn collect_exact_features(
             FeatureKind::DisplayName,
         ));
     }
+    if let Some(role) = local_role
+        && says_something(role)
+        && !ignored_words.contains(role)
+    {
+        out.push((
+            fnv64(&[b"loc:", role.as_bytes()]),
+            meta_slot(b"loc:", role),
+            FeatureKind::DisplayName,
+        ));
+    }
+    for w in url_path_words.iter().filter(|w| keep(w)) {
+        out.push((
+            fnv64(&[b"up:", w.as_bytes()]),
+            meta_slot(b"up:", w),
+            FeatureKind::Bigram,
+        ));
+    }
 
     out.sort_unstable_by_key(|&(h64, _, _)| h64);
     out.dedup_by_key(|(h64, _, _)| *h64);
@@ -581,13 +535,13 @@ struct ExactStat {
     spam_subjs: u32,
 }
 
-fn select_stable_slots(
+fn accumulate_exact_stats(
     samples: &[Sample],
     sources: &[Source],
-    min_campaigns: u32,
-) -> (Vec<bool>, Vec<bool>, Vec<f32>, usize, usize) {
-    let mut stats: HashMap<u64, ExactStat> =
-        HashMap::with_capacity((samples.len() * 24).min(640_000));
+    capacity: usize,
+    mut for_each_feature: impl FnMut(usize, &mut dyn FnMut(u64, u32, FeatureKind)),
+) -> HashMap<u64, ExactStat> {
+    let mut stats: HashMap<u64, ExactStat> = HashMap::with_capacity(capacity);
 
     let mut by_dom: Vec<usize> = (0..samples.len()).collect();
     by_dom.sort_unstable_by_key(|&i| samples[i].domain_hash);
@@ -595,7 +549,7 @@ fn select_stable_slots(
         let s = &samples[idx];
         let src_w = sources[s.source].weight;
         let dom = s.domain_hash ^ 1;
-        for &(h64, s18, kind) in &s.exact_features {
+        for_each_feature(idx, &mut |h64, s18, kind| {
             let st = stats.entry(h64).or_insert_with(|| ExactStat {
                 slot18: s18,
                 kind,
@@ -610,23 +564,40 @@ fn select_stable_slots(
             } else {
                 st.ham_mass += src_w;
             }
-        }
+        });
     }
 
     let mut by_subj: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].spam).collect();
     by_subj.sort_unstable_by_key(|&i| samples[i].subject_hash);
     for &idx in &by_subj {
-        let s = &samples[idx];
-        let subj = s.subject_hash ^ 1;
-        for &(h64, _, _) in &s.exact_features {
+        let subj = samples[idx].subject_hash ^ 1;
+        for_each_feature(idx, &mut |h64, _, _| {
             if let Some(st) = stats.get_mut(&h64)
                 && st.last_subj != subj
             {
                 st.last_subj = subj;
                 st.spam_subjs += 1;
             }
-        }
+        });
     }
+    stats
+}
+
+fn select_stable_slots(
+    samples: &[Sample],
+    sources: &[Source],
+    min_campaigns: u32,
+) -> (Vec<bool>, Vec<bool>, Vec<f32>, usize, usize) {
+    let stats = accumulate_exact_stats(
+        samples,
+        sources,
+        (samples.len() * 24).min(640_000),
+        |idx, emit| {
+            for &(h64, s18, kind) in &samples[idx].exact_features {
+                emit(h64, s18, kind);
+            }
+        },
+    );
 
     let mut allow_pos = vec![false; SLOTS];
     let mut allow_neg = vec![false; SLOTS];
@@ -682,8 +653,6 @@ fn populate_witness_pairs(
     allow_pos: &mut [bool],
     allow_neg: &mut [bool],
 ) -> Vec<Vec<u32>> {
-    let mut pair_stats: HashMap<u64, ExactStat> =
-        HashMap::with_capacity((samples.len() * 8).min(256_000));
     let top_words: Vec<_> = samples
         .iter()
         .map(|s| {
@@ -697,53 +666,24 @@ fn populate_witness_pairs(
         })
         .collect();
 
-    let mut by_dom: Vec<usize> = (0..samples.len()).collect();
-    by_dom.sort_unstable_by_key(|&i| samples[i].domain_hash);
-    for &idx in &by_dom {
-        let s = &samples[idx];
-        let src_w = sources[s.source].weight;
-        let dom = s.domain_hash ^ 1;
-        let (top, w_cnt) = top_words[idx];
-        for a in 0..w_cnt {
-            for b in (a + 1)..w_cnt {
-                let exact_key = (u64::from(top[a]) << 32) | u64::from(top[b]);
-                let ws = witness_pair_slot(top[a], top[b]);
-                let st = pair_stats.entry(exact_key).or_insert_with(|| ExactStat {
-                    slot18: ws,
-                    kind: FeatureKind::Bigram,
-                    ..ExactStat::default()
-                });
-                if s.spam {
-                    st.spam_msgs += 1;
-                    if st.last_dom != dom {
-                        st.last_dom = dom;
-                        st.spam_doms += 1;
-                    }
-                } else {
-                    st.ham_mass += src_w;
+    let pair_stats = accumulate_exact_stats(
+        samples,
+        sources,
+        (samples.len() * 8).min(256_000),
+        |idx, emit| {
+            let (top, w_cnt) = top_words[idx];
+            for a in 0..w_cnt {
+                for b in (a + 1)..w_cnt {
+                    let exact_key = (u64::from(top[a]) << 32) | u64::from(top[b]);
+                    emit(
+                        exact_key,
+                        witness_pair_slot(top[a], top[b]),
+                        FeatureKind::Bigram,
+                    );
                 }
             }
-        }
-    }
-
-    let mut by_subj: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].spam).collect();
-    by_subj.sort_unstable_by_key(|&i| samples[i].subject_hash);
-    for &idx in &by_subj {
-        let s = &samples[idx];
-        let subj = s.subject_hash ^ 1;
-        let (top, w_cnt) = top_words[idx];
-        for a in 0..w_cnt {
-            for b in (a + 1)..w_cnt {
-                let exact_key = (u64::from(top[a]) << 32) | u64::from(top[b]);
-                if let Some(st) = pair_stats.get_mut(&exact_key)
-                    && st.last_subj != subj
-                {
-                    st.last_subj = subj;
-                    st.spam_subjs += 1;
-                }
-            }
-        }
-    }
+        },
+    );
 
     for st in pair_stats.values() {
         let slot_idx = st.slot18 as usize;
@@ -788,8 +728,16 @@ fn learn_dense(dense: &mut [Weight; DENSE_LEN], mut mask: u32, error: f32) {
             if w.value > 0.0 {
                 w.value = 0.0;
             }
-        } else if w.value < 0.0 {
-            w.value = 0.0;
+        } else {
+            if w.value < 0.0 {
+                w.value = 0.0;
+            }
+            // Bit 31 (`DENSE_UNVERIFIED_EXTERNAL_LINKS`) only observes explicit DMARC failures
+            // under `AssumedAuth::Pass` training, whereas SDK callers default to `auth=none`;
+            // cap its weight so missing auth headers never inflate wanted-mail scores.
+            if bit == 31 && w.value > 0.45 {
+                w.value = 0.45;
+            }
         }
         mask &= mask - 1;
     }
@@ -880,9 +828,9 @@ fn train_stage_a_unigrams(
     sources: &[Source],
 ) -> StageAUnigrams {
     let head_weights = compute_head_sample_weights(samples, cfg, bulk_confuser_head, sources);
-    let mut weights = vec![Weight::NEW; UNIGRAM_SLOTS];
-    let mut constant = Weight::NEW;
-    let mut languages = [Weight::NEW; LANGUAGES];
+    let mut weights = vec![WEIGHT_NEW; UNIGRAM_SLOTS];
+    let mut constant = WEIGHT_NEW;
+    let mut languages = [WEIGHT_NEW; LANGUAGES];
 
     let mut order: Vec<usize> = (0..samples.len()).collect();
     let mut random = if bulk_confuser_head {
@@ -913,7 +861,7 @@ fn train_stage_a_unigrams(
             {
                 let i = s as usize;
                 let w = &mut weights[i];
-                w.learn(error * factor + cfg.decay * w.value);
+                w.learn_with_lr(error * factor + cfg.decay * w.value, LEARNING_RATE);
                 if !allow_pos[i] && w.value > 0.0 {
                     w.value = 0.0;
                 }
@@ -923,8 +871,8 @@ fn train_stage_a_unigrams(
                     w.value = neg_floor[i];
                 }
             }
-            language.learn(error * LANGUAGE_STRENGTH);
-            constant.learn(error);
+            language.learn_with_lr(error * LANGUAGE_STRENGTH, LEARNING_RATE);
+            constant.learn_with_lr(error, LEARNING_RATE);
         }
     }
 
@@ -1046,8 +994,8 @@ fn finish_head_interactions(
         .collect();
 
     let inter_len = SLOTS - UNIGRAM_SLOTS;
-    let mut inter_weights = vec![Weight::NEW; inter_len];
-    let mut dense = [Weight::NEW; DENSE_LEN];
+    let mut inter_weights = vec![WEIGHT_NEW; inter_len];
+    let mut dense = [WEIGHT_NEW; DENSE_LEN];
     let mut win_weight = Weight {
         value: if bulk_confuser_head { 0.05 } else { 0.25 },
         squares: 1e-4,
@@ -1284,6 +1232,10 @@ fn finish_head_interactions(
             (doc_u + sum_b * b_factor + sum_w * w_factor, lead, burst)
         })
         .collect();
+
+    // Gently refresh `constant` accumulator for post-CD intercept calibration while keeping `dense`
+    // accumulators smooth so low-frequency structural bits never overshoot.
+    stage_a.constant.squares = (stage_a.constant.squares * 0.05).max(1.0);
 
     for _ in 0..POST_QUANT_CALIBRATION_PASSES {
         shuffle(&mut order, &mut random);
@@ -1587,15 +1539,6 @@ fn fit_lloyd_1d(sorted_vals: &[f32], k_count: usize, fallback: f32) -> Vec<f32> 
         }
     }
     centroids
-}
-
-fn shuffle(order: &mut [usize], random: &mut u64) {
-    for i in (1..order.len()).rev() {
-        *random ^= *random << 13;
-        *random ^= *random >> 7;
-        *random ^= *random << 17;
-        order.swap(i, (*random % (i as u64 + 1)) as usize);
-    }
 }
 
 const LANGUAGE_STRENGTH: f32 = 4.0;

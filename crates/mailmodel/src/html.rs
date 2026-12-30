@@ -3,100 +3,141 @@
 //! so the two cannot disagree about what the owner sees.
 
 use crate::skeleton::is_invisible_char;
+use crate::text::starts_ignore_case;
 use std::borrow::Cow;
-
-const ALLOWED_TAGS: &[&str] = &[
-    "a",
-    "abbr",
-    "b",
-    "blockquote",
-    "br",
-    "code",
-    "dd",
-    "del",
-    "div",
-    "dl",
-    "dt",
-    "em",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "i",
-    "img",
-    "ins",
-    "li",
-    "ol",
-    "p",
-    "pre",
-    "q",
-    "s",
-    "small",
-    "span",
-    "strong",
-    "sub",
-    "sup",
-    "table",
-    "tbody",
-    "td",
-    "tfoot",
-    "th",
-    "thead",
-    "tr",
-    "u",
-    "ul",
-];
-
-const DROP_CONTAINERS: &[&str] = &["object", "svg", "math", "template", "head"];
-
-const DROP_RAW_TEXT: &[&str] = &[
-    "script",
-    "style",
-    "iframe",
-    "noscript",
-    "title",
-    "textarea",
-    "xmp",
-    "noembed",
-    "noframes",
-    "plaintext",
-];
-
-const PHRASING_TAGS: &[&str] = &[
-    "a", "abbr", "b", "br", "code", "del", "em", "i", "img", "ins", "q", "s", "small", "span",
-    "strong", "sub", "sup", "u",
-];
 
 const MAX_TAG_DEPTH: usize = 64;
 
 const MAX_TABLE_SPAN: u16 = 100;
 
-/// Elements on lines of their own.
-const BLOCK_TAGS: &[&str] = &[
-    "blockquote",
-    "br",
-    "dd",
-    "div",
-    "dl",
-    "dt",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "li",
-    "ol",
-    "p",
-    "pre",
-    "table",
-    "tr",
-    "ul",
-];
+#[inline]
+fn allowed_tag_name(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "a" => "a",
+        "abbr" => "abbr",
+        "b" => "b",
+        "blockquote" => "blockquote",
+        "br" => "br",
+        "code" => "code",
+        "dd" => "dd",
+        "del" => "del",
+        "div" => "div",
+        "dl" => "dl",
+        "dt" => "dt",
+        "em" => "em",
+        "h1" => "h1",
+        "h2" => "h2",
+        "h3" => "h3",
+        "h4" => "h4",
+        "h5" => "h5",
+        "h6" => "h6",
+        "hr" => "hr",
+        "i" => "i",
+        "img" => "img",
+        "ins" => "ins",
+        "li" => "li",
+        "ol" => "ol",
+        "p" => "p",
+        "pre" => "pre",
+        "q" => "q",
+        "s" => "s",
+        "small" => "small",
+        "span" => "span",
+        "strong" => "strong",
+        "sub" => "sub",
+        "sup" => "sup",
+        "table" => "table",
+        "tbody" => "tbody",
+        "td" => "td",
+        "tfoot" => "tfoot",
+        "th" => "th",
+        "thead" => "thead",
+        "tr" => "tr",
+        "u" => "u",
+        "ul" => "ul",
+        _ => return None,
+    })
+}
+
+#[inline]
+fn drop_container_tag(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "object" => "object",
+        "svg" => "svg",
+        "math" => "math",
+        "template" => "template",
+        "head" => "head",
+        _ => return None,
+    })
+}
+
+#[inline]
+fn drop_raw_text_tag(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "script" => "script",
+        "style" => "style",
+        "iframe" => "iframe",
+        "noscript" => "noscript",
+        "title" => "title",
+        "textarea" => "textarea",
+        "xmp" => "xmp",
+        "noembed" => "noembed",
+        "noframes" => "noframes",
+        "plaintext" => "plaintext",
+        _ => return None,
+    })
+}
+
+#[inline]
+fn is_phrasing_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "abbr"
+            | "b"
+            | "br"
+            | "code"
+            | "del"
+            | "em"
+            | "i"
+            | "img"
+            | "ins"
+            | "q"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "u"
+    )
+}
+
+#[inline]
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "blockquote"
+            | "br"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "hr"
+            | "li"
+            | "ol"
+            | "p"
+            | "pre"
+            | "table"
+            | "tr"
+            | "ul"
+    )
+}
 
 /// A mail body made safe to show.
 #[derive(Clone, Debug, Default)]
@@ -197,22 +238,61 @@ impl Page {
     }
 
     fn show(&mut self, text: &str) {
-        // Fold whitespace as fragments arrive. Adjacent inline fragments
-        // without whitespace must remain adjacent, even across tag boundaries.
-        for ch in text.chars() {
-            if ch.is_whitespace() {
-                if ch == '\n' {
-                    self.separator = Some('\n');
+        // Fold whitespace as fragments arrive, copying contiguous non-whitespace runs in bulk.
+        // Adjacent inline fragments without whitespace must remain adjacent across tag boundaries.
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\n' {
+                        self.separator = Some('\n');
+                    } else {
+                        self.separator.get_or_insert(' ');
+                    }
+                    i += 1;
                 } else {
-                    self.separator.get_or_insert(' ');
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if let Some(sep) = self.separator.take()
+                        && !self.facts.visible_text.is_empty()
+                    {
+                        self.facts.visible_text.push(sep);
+                    }
+                    self.facts.visible_text.push_str(&text[start..i]);
                 }
-            } else {
+            }
+        } else {
+            let mut run_start: Option<usize> = None;
+            for (idx, ch) in text.char_indices() {
+                if ch.is_whitespace() {
+                    if let Some(start) = run_start.take() {
+                        if let Some(sep) = self.separator.take()
+                            && !self.facts.visible_text.is_empty()
+                        {
+                            self.facts.visible_text.push(sep);
+                        }
+                        self.facts.visible_text.push_str(&text[start..idx]);
+                    }
+                    if ch == '\n' {
+                        self.separator = Some('\n');
+                    } else {
+                        self.separator.get_or_insert(' ');
+                    }
+                } else if run_start.is_none() {
+                    run_start = Some(idx);
+                }
+            }
+            if let Some(start) = run_start {
                 if let Some(sep) = self.separator.take()
                     && !self.facts.visible_text.is_empty()
                 {
                     self.facts.visible_text.push(sep);
                 }
-                self.facts.visible_text.push(ch);
+                self.facts.visible_text.push_str(&text[start..]);
             }
         }
         if let Some(link) = &mut self.link {
@@ -230,7 +310,7 @@ impl Page {
 
     /// Keep the words of neighbouring blocks and cells apart.
     fn separate(&mut self, tag: &str) {
-        if BLOCK_TAGS.contains(&tag) {
+        if is_block_tag(tag) {
             self.show("\n");
         } else if matches!(tag, "td" | "th") {
             self.show(" ");
@@ -262,25 +342,42 @@ impl Page {
 impl HtmlFacts {
     /// Note what a tag would do in a browser that ran the original.
     fn note_active_tag(&mut self, tag: &str, attrs: &str) {
-        let attr = |name: &str| {
-            parse_attrs(attrs)
-                .into_iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.trim().to_owned())
-        };
         match tag {
             "form" => {
                 self.forms = self.forms.saturating_add(1);
-                self.form_actions
-                    .extend(attr("action").filter(|url| !url.is_empty()));
+                if let Some(url) = find_attr(attrs, "action") {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() {
+                        self.form_actions.push(trimmed.to_owned());
+                    }
+                }
             }
-            "input" if attr("type").is_some_and(|ty| ty.eq_ignore_ascii_case("password")) => {
-                self.password_inputs = self.password_inputs.saturating_add(1);
+            "input" => {
+                if find_attr(attrs, "type")
+                    .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("password"))
+                {
+                    self.password_inputs = self.password_inputs.saturating_add(1);
+                }
             }
-            "meta" if attr("http-equiv").is_some_and(|on| on.eq_ignore_ascii_case("refresh")) => {
-                self.meta_refreshes = self.meta_refreshes.saturating_add(1);
-                self.meta_refresh_urls
-                    .extend(attr("content").and_then(|content| refresh_url(&content)));
+            "meta" => {
+                let mut is_refresh = false;
+                let mut content: Option<Cow<'_, str>> = None;
+                visit_raw_attrs(attrs, |name, raw_val| {
+                    if !is_refresh && name.eq_ignore_ascii_case("http-equiv") {
+                        let v = decode_attr_val(raw_val);
+                        is_refresh = v.trim().eq_ignore_ascii_case("refresh");
+                    } else if content.is_none() && name.eq_ignore_ascii_case("content") {
+                        content = Some(decode_attr_val(raw_val));
+                    }
+                });
+                if is_refresh {
+                    self.meta_refreshes = self.meta_refreshes.saturating_add(1);
+                    if let Some(c) = content
+                        && let Some(url) = refresh_url(c.trim())
+                    {
+                        self.meta_refresh_urls.push(url);
+                    }
+                }
             }
             _ => {}
         }
@@ -288,10 +385,8 @@ impl HtmlFacts {
 
     /// Count text of a hidden passage. A preview line is often padded with invisible characters.
     fn note_hidden_text(&mut self, raw: &str, passage: &mut Removed) {
-        let text: String = decode_html_entities(raw)
-            .chars()
-            .filter(|c| !is_invisible_char(*c))
-            .collect();
+        let decoded = decode_attr_val(raw);
+        let text: String = decoded.chars().filter(|c| !is_invisible_char(*c)).collect();
         let readable = collapse_whitespace(&text).len();
         self.hidden_text_bytes = self.hidden_text_bytes.saturating_add(readable);
         if readable > 0 && !std::mem::replace(&mut passage.counted, true) {
@@ -303,38 +398,77 @@ impl HtmlFacts {
 // Mailers often put a second copy of the subject and a truncated preview before the
 // body. Recognize explicit hiding before discarding CSS. Never copy sender styles or
 // treat aria-hidden (common on visible layout tables) as a visibility instruction.
-fn is_hidden(attrs: &[Attribute<'_>]) -> bool {
-    attrs.iter().any(|(name, value)| {
-        if name != "style" {
-            return name == "hidden";
+fn is_hidden_style(value: &str) -> bool {
+    let mut zero_height = false;
+    let mut zero_font = false;
+    let mut transparent = false;
+    let mut clipped = false;
+    for declaration in value.split(';') {
+        let Some((property, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let prop = property.trim();
+        let Some(&first) = prop.as_bytes().first() else {
+            continue;
+        };
+        // Fast dispatch on first ASCII letter to skip irrelevant CSS declarations immediately.
+        let first_lo = first.to_ascii_lowercase();
+        if !matches!(first_lo, b'd' | b'v' | b'o' | b'c' | b'f' | b'h' | b'm') {
+            continue;
         }
-        let mut zero_height = false;
-        let mut zero_font = false;
-        let mut transparent = false;
-        let mut clipped = false;
-        for declaration in value.split(';') {
-            let Some((property, value)) = declaration.split_once(':') else {
-                continue;
-            };
-            let value = match value.split_once('!') {
-                Some((v, p)) if p.trim().eq_ignore_ascii_case("important") => v,
-                Some(_) => continue,
-                None => value,
-            };
-            match (
-                ascii_lower(property.trim()).as_ref(),
-                ascii_lower(value.trim()).as_ref(),
-            ) {
-                ("display", "none") | ("visibility", "hidden") => return true,
-                ("color", "transparent") => transparent = true,
-                ("font-size", "0" | "0px" | "0em" | "0pt" | "0rem") => zero_font = true,
-                ("height" | "max-height", "0" | "0px" | "0em") => zero_height = true,
-                ("overflow" | "overflow-y", "hidden" | "clip") => clipped = true,
-                _ => {}
+        let value = match value.split_once('!') {
+            Some((v, p)) if p.trim().eq_ignore_ascii_case("important") => v,
+            Some(_) => continue,
+            None => value,
+        };
+        let val = value.trim();
+        match first_lo {
+            b'd' if prop.eq_ignore_ascii_case("display") && val.eq_ignore_ascii_case("none") => {
+                return true;
             }
+            b'v' if prop.eq_ignore_ascii_case("visibility")
+                && val.eq_ignore_ascii_case("hidden") =>
+            {
+                return true;
+            }
+            b'o' if prop.eq_ignore_ascii_case("opacity")
+                && (val == "0" || val == "0.0" || val == ".0") =>
+            {
+                return true;
+            }
+            b'o' if (prop.eq_ignore_ascii_case("overflow")
+                || prop.eq_ignore_ascii_case("overflow-y"))
+                && (val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("clip")) =>
+            {
+                clipped = true;
+            }
+            b'c' if prop.eq_ignore_ascii_case("color")
+                && val.eq_ignore_ascii_case("transparent") =>
+            {
+                transparent = true;
+            }
+            b'f' if prop.eq_ignore_ascii_case("font-size")
+                && (val == "0"
+                    || val.eq_ignore_ascii_case("0px")
+                    || val.eq_ignore_ascii_case("0em")
+                    || val.eq_ignore_ascii_case("0pt")
+                    || val.eq_ignore_ascii_case("0rem")) =>
+            {
+                zero_font = true;
+            }
+            b'h' | b'm'
+                if (prop.eq_ignore_ascii_case("height")
+                    || prop.eq_ignore_ascii_case("max-height"))
+                    && (val == "0"
+                        || val.eq_ignore_ascii_case("0px")
+                        || val.eq_ignore_ascii_case("0em")) =>
+            {
+                zero_height = true;
+            }
+            _ => {}
         }
-        (zero_height && clipped) || (zero_height && zero_font && transparent)
-    })
+    }
+    (zero_height && clipped) || (zero_height && zero_font && transparent)
 }
 
 /// Strictly sanitize an untrusted HTML mail body with an allowlist of tags and attributes.
@@ -424,9 +558,10 @@ fn walk(
 
         if bytes[i] != b'<' {
             let start = i;
-            while i < bytes.len() && bytes[i] != b'<' {
-                i += 1;
-            }
+            i = bytes[start..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |rel| start + rel);
             match &mut removed {
                 None => page.write_text(&raw_html[start..i]),
                 Some(passage) if passage.hidden && !text_only => {
@@ -474,8 +609,9 @@ fn walk(
             && removed.is_none()
             && tag_inner != "a"
             && !is_void_tag(tag_inner)
-            && ALLOWED_TAGS.contains(&tag_inner)
+            && allowed_tag_name(tag_inner).is_some()
         {
+            page.separate(tag_inner);
             continue;
         }
         let tag_inner = tag_inner.trim();
@@ -503,7 +639,7 @@ fn walk(
 
         if !is_closing
             && !foreign_self_closed
-            && let Some(&tag) = DROP_RAW_TEXT.iter().find(|&&t| t == tag_name)
+            && let Some(tag) = drop_raw_text_tag(&tag_name)
         {
             raw_text = Some(tag);
             continue;
@@ -518,8 +654,8 @@ fn walk(
             let implied_end = match passage.tag {
                 "head" => !is_closing && tag_name == "body",
                 "p" => {
-                    ALLOWED_TAGS.contains(&tag_name.as_ref())
-                        && !PHRASING_TAGS.contains(&tag_name.as_ref())
+                    allowed_tag_name(&tag_name).is_some()
+                        && !is_phrasing_tag(&tag_name)
                         && (!is_closing
                             || (tag_name != "p"
                                 && page.open_tags.iter().any(|&open| open == tag_name)))
@@ -544,7 +680,7 @@ fn walk(
         }
         if !is_closing
             && !foreign_self_closed
-            && let Some(&tag) = DROP_CONTAINERS.iter().find(|&&t| t == tag_name)
+            && let Some(tag) = drop_container_tag(&tag_name)
         {
             removed = Some(Removed {
                 tag,
@@ -555,7 +691,7 @@ fn walk(
             continue;
         }
 
-        let Some(&allowed_tag) = ALLOWED_TAGS.iter().find(|&&t| t == tag_name) else {
+        let Some(allowed_tag) = allowed_tag_name(&tag_name) else {
             continue;
         };
         let is_void = is_void_tag(allowed_tag);
@@ -567,14 +703,41 @@ fn walk(
             continue;
         }
 
-        let attrs = parse_attrs(attr_str);
-        let attr = |name: &str| {
-            attrs
-                .iter()
-                .find(|(key, _)| key == name)
-                .map_or("", |(_, value)| value.trim())
-        };
-        if is_hidden(&attrs) {
+        let mut hidden = false;
+        let mut raw_href: Option<&str> = None;
+        let mut raw_src: Option<&str> = None;
+        let mut raw_alt: Option<&str> = None;
+        let mut raw_role: Option<&str> = None;
+        if !attr_str.is_empty() {
+            visit_raw_attrs(attr_str, |name, val| {
+                if !hidden {
+                    if name.eq_ignore_ascii_case("hidden") {
+                        hidden = true;
+                    } else if name.eq_ignore_ascii_case("style") {
+                        let decoded = decode_attr_val(val);
+                        if is_hidden_style(&decoded) {
+                            hidden = true;
+                        }
+                    }
+                }
+                if allowed_tag == "a" && raw_href.is_none() && name.eq_ignore_ascii_case("href") {
+                    raw_href = Some(val);
+                } else if allowed_tag == "img" {
+                    if raw_src.is_none() && name.eq_ignore_ascii_case("src") {
+                        raw_src = Some(val);
+                    } else if raw_alt.is_none() && name.eq_ignore_ascii_case("alt") {
+                        raw_alt = Some(val);
+                    }
+                } else if render
+                    && allowed_tag == "table"
+                    && raw_role.is_none()
+                    && name.eq_ignore_ascii_case("role")
+                {
+                    raw_role = Some(val);
+                }
+            });
+        }
+        if hidden {
             if !is_void {
                 removed = Some(Removed {
                     tag: allowed_tag,
@@ -586,7 +749,9 @@ fn walk(
             continue;
         }
         if allowed_tag == "img" {
-            let (src, alt) = (attr("src"), attr("alt"));
+            let src_decoded = raw_src.map(decode_attr_val).unwrap_or(Cow::Borrowed(""));
+            let alt_decoded = raw_alt.map(decode_attr_val).unwrap_or(Cow::Borrowed(""));
+            let (src, alt) = (src_decoded.trim(), alt_decoded.trim());
             let is_remote =
                 starts_ignore_case(src, "http://") || starts_ignore_case(src, "https://");
             if is_remote && !*allow_remote_images {
@@ -599,9 +764,9 @@ fn walk(
                 page.show_image(alt);
                 continue;
             }
-            let src = if starts_ignore_case(src, "cid:") {
+            let src: Cow<'_, str> = if starts_ignore_case(src, "cid:") {
                 match embedded(&src[4..]) {
-                    Some(url) => url,
+                    Some(url) => Cow::Owned(url),
                     None => {
                         page.html.escaped(alt);
                         page.show_image(alt);
@@ -609,18 +774,14 @@ fn walk(
                     }
                 }
             } else if is_remote {
-                if render {
-                    escape_html(src)
-                } else {
-                    String::new()
-                }
+                Cow::Borrowed(src)
             } else {
                 // Drop data:, javascript:, file:, etc.
                 continue;
             };
             page.facts.images = page.facts.images.saturating_add(1);
             page.html.push_str("<img src=\"");
-            page.html.push_str(&src);
+            page.html.escaped(&src);
             page.html.push('"');
             if !alt.is_empty() {
                 page.html.push_str(" alt=\"");
@@ -639,7 +800,8 @@ fn walk(
             // A browser ends an open link where the next one begins.
             page.close(pos);
         }
-        if !is_void && page.open_tags.len() >= MAX_TAG_DEPTH {
+        if !is_void && allowed_tag != "a" && page.open_tags.len() >= MAX_TAG_DEPTH {
+            page.separate(allowed_tag);
             continue;
         }
         page.separate(allowed_tag);
@@ -647,7 +809,8 @@ fn walk(
         if allowed_tag == "a" {
             page.end_link();
             page.html.push_str("<a");
-            let href = attr("href");
+            let href_decoded = raw_href.map(decode_attr_val).unwrap_or(Cow::Borrowed(""));
+            let href = href_decoded.trim();
             if !text_only && is_safe_link_url(href) {
                 page.html.push_str(" href=\"");
                 page.html.escaped(href);
@@ -672,30 +835,54 @@ fn walk(
         }
         page.html.push('<');
         page.html.push_str(allowed_tag);
-        let role = attr("role");
-        if allowed_tag == "table"
-            && (role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none"))
-        {
-            page.html.push_str(" role=\"presentation\"");
+        if let Some(role_raw) = raw_role {
+            let role_decoded = decode_attr_val(role_raw);
+            let role = role_decoded.trim();
+            if role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none") {
+                page.html.push_str(" role=\"presentation\"");
+            }
         }
-        for (name, value) in &attrs {
-            let value = match name.as_ref() {
-                "colspan" | "rowspan" => match value.parse::<u16>() {
-                    Ok(span) if (1..=MAX_TABLE_SPAN).contains(&span) => span.to_string(),
-                    _ => continue,
-                },
-                "start" if allowed_tag == "ol" => match value.parse::<u32>() {
-                    Ok(start) => start.to_string(),
-                    Err(_) => continue,
-                },
-                "title" => escape_html(value),
-                _ => continue,
-            };
-            page.html.push(' ');
-            page.html.push_str(name);
-            page.html.push_str("=\"");
-            page.html.push_str(&value);
-            page.html.push('"');
+        if !attr_str.is_empty() {
+            visit_raw_attrs(attr_str, |name, raw_val| {
+                let canonical = if name.eq_ignore_ascii_case("colspan") {
+                    "colspan"
+                } else if name.eq_ignore_ascii_case("rowspan") {
+                    "rowspan"
+                } else if allowed_tag == "ol" && name.eq_ignore_ascii_case("start") {
+                    "start"
+                } else if name.eq_ignore_ascii_case("title") {
+                    "title"
+                } else {
+                    return;
+                };
+                let decoded = decode_attr_val(raw_val);
+                let val = decoded.as_ref();
+                match canonical {
+                    "colspan" | "rowspan" => match val.parse::<u16>() {
+                        Ok(span) if (1..=MAX_TABLE_SPAN).contains(&span) => {
+                            page.html.push(' ');
+                            page.html.push_str(canonical);
+                            page.html.push_str("=\"");
+                            page.html.push_str(&span.to_string());
+                            page.html.push('"');
+                        }
+                        _ => {}
+                    },
+                    "start" => {
+                        if let Ok(start) = val.parse::<u32>() {
+                            page.html.push_str(" start=\"");
+                            page.html.push_str(&start.to_string());
+                            page.html.push('"');
+                        }
+                    }
+                    "title" => {
+                        page.html.push_str(" title=\"");
+                        page.html.escaped(val);
+                        page.html.push('"');
+                    }
+                    _ => {}
+                }
+            });
         }
         page.html.push('>');
         if !is_void {
@@ -715,24 +902,42 @@ fn is_void_tag(tag: &str) -> bool {
     matches!(tag, "br" | "hr" | "img")
 }
 
-/// The `>` that ends a tag. A quoted value may hold any other.
+/// The `>` that ends a tag. Quotes only open a quoted attribute value right after `=`.
 fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    bytes[start..]
-        .iter()
-        .position(|&b| {
-            match quote {
-                Some(q) if b == q => quote = None,
-                Some(_) => {}
-                None if b == b'"' || b == b'\'' => quote = Some(b),
-                None => return b == b'>',
+    let mut state = 0u8; // 0: name, 1: after '=', 2: unquoted value, 3: '"', 4: '\''
+    for (offset, &b) in bytes[start..].iter().enumerate() {
+        match state {
+            3 => {
+                if b == b'"' {
+                    state = 0;
+                }
             }
-            false
-        })
-        .map(|at| start + at)
+            4 => {
+                if b == b'\'' {
+                    state = 0;
+                }
+            }
+            0 => match b {
+                b'>' => return Some(start + offset),
+                b'=' => state = 1,
+                _ => {}
+            },
+            1 => match b {
+                b'>' => return Some(start + offset),
+                b'"' => state = 3,
+                b'\'' => state = 4,
+                b if b.is_ascii_whitespace() => {}
+                _ => state = 2,
+            },
+            _ => match b {
+                b'>' => return Some(start + offset),
+                b if b.is_ascii_whitespace() => state = 0,
+                _ => {}
+            },
+        }
+    }
+    None
 }
-
-type Attribute<'a> = (Cow<'a, str>, Cow<'a, str>);
 
 fn ascii_lower(input: &str) -> Cow<'_, str> {
     if input.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -742,8 +947,17 @@ fn ascii_lower(input: &str) -> Cow<'_, str> {
     }
 }
 
-/// The attributes of a tag, names in lowercase and values decoded.
-fn parse_attrs(input: &str) -> Vec<Attribute<'_>> {
+#[inline]
+fn decode_attr_val(raw: &str) -> Cow<'_, str> {
+    if raw.contains('&') {
+        Cow::Owned(decode_html_entities(raw))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+/// Zero-allocation attribute scanner: invokes `visit(raw_name, raw_value)` for each attribute.
+fn visit_raw_attrs<'a>(input: &'a str, mut visit: impl FnMut(&'a str, &'a str)) {
     let bytes = input.as_bytes();
     let until = |from: usize, stop: fn(u8) -> bool| {
         bytes[from..]
@@ -751,7 +965,6 @@ fn parse_attrs(input: &str) -> Vec<Attribute<'_>> {
             .position(|&b| stop(b))
             .map_or(bytes.len(), |at| from + at)
     };
-    let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         i = until(i, |b| !b.is_ascii_whitespace());
@@ -760,7 +973,7 @@ fn parse_attrs(input: &str) -> Vec<Attribute<'_>> {
             i += 1;
             continue;
         }
-        let name = ascii_lower(&input[i..name_end]);
+        let name = &input[i..name_end];
         i = until(name_end, |b| !b.is_ascii_whitespace());
         let mut value = "";
         if bytes.get(i) == Some(&b'=') {
@@ -774,14 +987,18 @@ fn parse_attrs(input: &str) -> Vec<Attribute<'_>> {
             // Step over the closing quote or the space.
             i = end + 1;
         }
-        let decoded = if value.contains('&') {
-            Cow::Owned(decode_html_entities(value))
-        } else {
-            Cow::Borrowed(value)
-        };
-        out.push((name, decoded));
+        visit(name, value);
     }
-    out
+}
+
+fn find_attr<'a>(input: &'a str, target: &str) -> Option<Cow<'a, str>> {
+    let mut found = None;
+    visit_raw_attrs(input, |name, val| {
+        if found.is_none() && name.eq_ignore_ascii_case(target) {
+            found = Some(decode_attr_val(val));
+        }
+    });
+    found
 }
 
 /// True for a web or mail address that a message may link to.
@@ -851,9 +1068,12 @@ pub fn decode_html_entities(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'&' {
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
+            let next_amp = bytes[i..]
+                .iter()
+                .position(|&b| b == b'&')
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&input[i..next_amp]);
+            i = next_amp;
             continue;
         }
         let rest = &input[i + 1..];
@@ -867,30 +1087,35 @@ pub fn decode_html_entities(input: &str) -> String {
                 (false, num_rest)
             };
             let max_digits = if is_hex { 6 } else { 7 };
-            let d_len = digits_src
-                .bytes()
-                .take(max_digits)
-                .take_while(|b| {
-                    if is_hex {
-                        b.is_ascii_hexdigit()
-                    } else {
-                        b.is_ascii_digit()
-                    }
-                })
-                .count();
-            if d_len > 0 {
-                let radix = if is_hex { 16 } else { 10 };
-                if let Ok(code) = u32::from_str_radix(&digits_src[..d_len], radix) {
-                    let prefix_bytes = 1 + 1 + usize::from(is_hex) + d_len;
-                    let has_semi = bytes.get(i + prefix_bytes) == Some(&b';');
-                    if let Some(ch) = char::from_u32(code).filter(|c| *c != '\0') {
-                        out.push(ch);
-                    } else {
-                        out.push(' ');
-                    }
-                    i += prefix_bytes + usize::from(has_semi);
-                    continue;
+            let is_digit = |b: u8| {
+                if is_hex {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
                 }
+            };
+            let leading_zeros = digits_src.bytes().take_while(|&b| b == b'0').count();
+            let sig_src = &digits_src[leading_zeros..];
+            let total_sig = sig_src.bytes().take_while(|&b| is_digit(b)).count();
+            let total_digits = leading_zeros + total_sig;
+            if total_digits > 0 {
+                let prefix_bytes = 1 + 1 + usize::from(is_hex) + total_digits;
+                let has_semi = bytes.get(i + prefix_bytes) == Some(&b';');
+                let code = if total_sig == 0 {
+                    Some(0u32)
+                } else if total_sig <= max_digits {
+                    let radix = if is_hex { 16 } else { 10 };
+                    u32::from_str_radix(&sig_src[..total_sig], radix).ok()
+                } else {
+                    None
+                };
+                if let Some(ch) = code.and_then(char::from_u32).filter(|c| *c != '\0') {
+                    out.push(ch);
+                } else {
+                    out.push(' ');
+                }
+                i += prefix_bytes + usize::from(has_semi);
+                continue;
             }
         } else if let Some(semi) = rest.bytes().take(16).position(|b| b == b';') {
             let name = &rest[..semi];
@@ -940,11 +1165,6 @@ fn named_entity(name: &str) -> Option<&'static str> {
         "ic" | "InvisibleComma" => "\u{2063}",
         _ => return None,
     })
-}
-
-fn starts_ignore_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
 fn collapse_whitespace(s: &str) -> String {

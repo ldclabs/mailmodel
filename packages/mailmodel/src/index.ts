@@ -36,7 +36,7 @@ interface WasmExports {
 }
 
 export const VERDICT_VERSION = 1;
-export const ENGINE_REV = 6;
+export const ENGINE_REV = 7;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -307,6 +307,17 @@ export class Scorer {
 
   scoreEml(rawEml: Uint8Array | ArrayBuffer | string, options?: EmlOptions, messageId?: string): GuardVerdict {
     return this.call({ op: "eml", options, message_id: messageId }, toBytes(rawEml));
+  }
+
+  classifyCategory(input: MessageInput): CategoryAssessment {
+    return this.call({ op: "classify", message: input });
+  }
+
+  classifyCategoryEml(
+    rawEml: Uint8Array | ArrayBuffer | string,
+    options?: EmlOptions
+  ): CategoryAssessment {
+    return this.call({ op: "classify_eml", options }, toBytes(rawEml));
   }
 }
 
