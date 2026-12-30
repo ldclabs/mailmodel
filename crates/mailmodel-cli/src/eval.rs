@@ -56,8 +56,13 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut samples: Vec<(SampleLabel, PathBuf)> = Vec::new();
     let (mut sent, mut out, mut baseline) = (Vec::new(), None, None);
     let mut auth = AssumedAuth::Pass;
+    let mut quantiles = false;
     let mut iter = args.iter();
     while let Some(option) = iter.next() {
+        if option == "--quantiles" {
+            quantiles = true;
+            continue;
+        }
         let value = iter.next().ok_or(format!("{option} needs a value"))?;
         let path = PathBuf::from(value);
         match option.as_str() {
@@ -78,18 +83,44 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 
     let mut verdicts = Vec::new();
+    let mut diag: Vec<(SampleLabel, bool, bool, bool, usize, f32, f32)> = Vec::new();
     let mut times = Vec::new();
     for (label, path) in &samples {
         each_message(path, &mut |file, raw| {
             let started = Instant::now();
             let verdict = score_eml_with_context(raw, auth, &trust, None, None);
             times.push(started.elapsed());
+            if quantiles {
+                let parsed = mail_model::parse_eml(raw, auth);
+                let (prot, bulk, u_cnt, g, b) = parsed.message.with_guard_message(|gm| {
+                    let ext = mail_model::extract_message(gm);
+                    let bulk = gm.has_list_headers || ext.links.unique_domains.len() > 1;
+                    let u_cnt = mail_model::prior::unigram_slot_count(&ext.text.word_slots);
+                    let (g, b) = mail_model::prior::spam_scores_full(
+                        &ext.text.word_slots,
+                        &ext.text.body_unigram_seq,
+                        ext.dense_mask,
+                    );
+                    (
+                        verdict.spam.protected_known_or_transactional,
+                        bulk,
+                        u_cnt,
+                        g,
+                        b,
+                    )
+                });
+                let caught = verdict.has_phishing_warning() || verdict.spam.flagged;
+                diag.push((*label, caught, prot, bulk, u_cnt, g, b));
+            }
             verdicts.push(SampleVerdict::new(file.to_owned(), *label, verdict));
         })?;
     }
 
     for label in [SampleLabel::Ham, SampleLabel::Spam, SampleLabel::Phish] {
         summarize(label, &verdicts);
+        if quantiles {
+            summarize_quantiles(label, &diag);
+        }
     }
     if !times.is_empty() {
         times.sort_unstable();
@@ -186,6 +217,86 @@ fn compare(old: &[SampleVerdict], new: &[SampleVerdict]) {
                 after.file,
                 before.codes(),
                 after.codes()
+            );
+        }
+    }
+}
+
+fn summarize_quantiles(
+    label: SampleLabel,
+    diag: &[(SampleLabel, bool, bool, bool, usize, f32, f32)],
+) {
+    let rows: Vec<_> = diag.iter().filter(|d| d.0 == label).collect();
+    if rows.is_empty() {
+        return;
+    }
+    let mut gs: Vec<f32> = rows.iter().map(|d| d.5).collect();
+    let mut bs: Vec<f32> = rows.iter().map(|d| d.6).collect();
+    gs.sort_by(|a, b| a.total_cmp(b));
+    bs.sort_by(|a, b| a.total_cmp(b));
+    let pct = |v: &[f32], p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    println!(
+        "  [quantiles] general p50={:.2} p90={:.2} p99={:.2} p99.8={:.2} | bulk p50={:.2} p90={:.2} p99={:.2} p99.8={:.2}",
+        pct(&gs, 0.50),
+        pct(&gs, 0.90),
+        pct(&gs, 0.99),
+        pct(&gs, 0.998),
+        pct(&bs, 0.50),
+        pct(&bs, 0.90),
+        pct(&bs, 0.99),
+        pct(&bs, 0.998),
+    );
+    if label == SampleLabel::Spam {
+        let misses: Vec<_> = rows.iter().filter(|d| !d.1).collect();
+        let m_prot = misses.iter().filter(|d| d.2).count();
+        let m_short = misses.iter().filter(|d| !d.2 && d.4 < 16).count();
+        let m_bulk_gate = misses
+            .iter()
+            .filter(|d| !d.2 && d.3 && d.5 >= 7.6 && d.6 < 9.4)
+            .count();
+        let m_near = misses
+            .iter()
+            .filter(|d| !d.2 && !d.3 && d.5 >= 4.5 && d.5 < 7.6)
+            .count();
+        let m_bulk_near = misses
+            .iter()
+            .filter(|d| !d.2 && d.3 && (d.5 >= 4.5 || d.6 >= 4.5) && !(d.5 >= 7.6 && d.6 < 9.4))
+            .count();
+        let m_low = misses
+            .iter()
+            .filter(|d| !d.2 && d.5 < 4.5 && (!d.3 || d.6 < 4.5))
+            .count();
+        println!(
+            "  [spam misses={}] prot={m_prot}, short(<16u)={m_short}, bulk_head_blocked(g>=7.6,b<9.4)={m_bulk_gate}, nonbulk_near(4.5..7.6)={m_near}, bulk_near(4.5..9.4)={m_bulk_near}, low(<4.5)={m_low}",
+            misses.len()
+        );
+    } else if label == SampleLabel::Ham {
+        let unprot_nonbulk: Vec<_> = rows.iter().filter(|d| !d.2 && !d.3).collect();
+        let unprot_bulk: Vec<_> = rows.iter().filter(|d| !d.2 && d.3).collect();
+        let prot_rows: Vec<_> = rows.iter().filter(|d| d.2).collect();
+        for (tag, sub) in [
+            ("unprot_nonbulk", &unprot_nonbulk),
+            ("unprot_bulk", &unprot_bulk),
+            ("protected", &prot_rows),
+        ] {
+            if sub.is_empty() {
+                continue;
+            }
+            let mut sg: Vec<f32> = sub.iter().map(|d| d.5).collect();
+            let mut sb: Vec<f32> = sub.iter().map(|d| d.6).collect();
+            let mut smin: Vec<f32> = sub.iter().map(|d| d.5.min(d.6)).collect();
+            sg.sort_by(|a, b| a.total_cmp(b));
+            sb.sort_by(|a, b| a.total_cmp(b));
+            smin.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "  [ham {tag} n={}] g_p99={:.2} g_max={:.2} | b_p99={:.2} b_max={:.2} | min(g,b)_p99.5={:.2} min_max={:.2}",
+                sub.len(),
+                pct(&sg, 0.99),
+                sg[sg.len() - 1],
+                pct(&sb, 0.99),
+                sb[sb.len() - 1],
+                pct(&smin, 0.995),
+                smin[smin.len() - 1],
             );
         }
     }

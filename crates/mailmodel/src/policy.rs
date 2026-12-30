@@ -7,18 +7,21 @@ use crate::links::{
     is_high_abuse_gtld, normalize_email_address, parse_sender,
 };
 use crate::online::{MailGuardStateV1, OwnerScore, SketchFeatures, build_sketch_features};
-use crate::prior::{reads_like_self_consistent_spam, reads_like_spam_full};
+use crate::prior::{
+    extend_display_name_slots_ignoring, reads_like_self_consistent_spam, reads_like_spam_full,
+};
 use crate::rules::{LinkSummary, evaluate_phishing_rules, summarize_links};
 use crate::skeleton::{is_bait_domain, primary_domain_label};
 use crate::text::{
-    TextFacts, analyze_text_ignoring, count_homograph_words, disguised_word, normalize,
+    TextFacts, analyze_text_ignoring, count_homograph_words, disguised_word,
+    extract_display_name_words, normalize,
 };
 use crate::types::{
     CorrespondentOracle, ENGINE_REV, FeedbackLabel, GuardMessage, GuardReason, GuardReasonCode,
     GuardVerdict, MessageSource, PhishingAssessment, RiskLevel, SpamAssessment, VERDICT_VERSION,
 };
 
-/// Bit indices of the 24 document-level dense calibration features in `DMG3`.
+/// Bit indices of the 32 document-level dense calibration features in `DMG4`.
 pub const DENSE_ABUSE_GTLD: u32 = 1 << 0;
 pub const DENSE_PROMO_GTLD: u32 = 1 << 1;
 pub const DENSE_LINK_ABUSE_OR_PROMO_GTLD: u32 = 1 << 2;
@@ -43,6 +46,14 @@ pub const DENSE_CRYPTO_DEMAND: u32 = 1 << 20;
 pub const DENSE_SCAM_SOLICITATION: u32 = 1 << 21;
 pub const DENSE_EDGE_HELO_OR_PTR: u32 = 1 << 22;
 pub const DENSE_SELF_DOMAIN_LINKS: u32 = 1 << 23;
+pub const DENSE_AFFILIATE_QUERY: u32 = 1 << 24;
+pub const DENSE_FREEMAIL_BULK_OR_MULTI_EXT: u32 = 1 << 25;
+pub const DENSE_UNSUB_PROSE_NO_HEADER: u32 = 1 << 26;
+pub const DENSE_THREAD_OR_LIST_TAG: u32 = 1 << 27;
+pub const DENSE_PROMO_SUBJECT_SYMBOLS: u32 = 1 << 28;
+pub const DENSE_DISPLAY_NAME_SHOUT_OR_LURE: u32 = 1 << 29;
+pub const DENSE_SHORT_UNPROVEN_PITCH: u32 = 1 << 30;
+pub const DENSE_UNVERIFIED_EXTERNAL_LINKS: u32 = 1 << 31;
 
 /// Prepared intermediate facts extracted in a single pass from a [`GuardMessage`].
 pub struct ExtractedMessage {
@@ -54,7 +65,7 @@ pub struct ExtractedMessage {
     pub text: TextFacts,
     /// Cross-checked hyperlink summary.
     pub links: LinkSummary,
-    /// 24-bit document-level structural feature mask (undiluted by body word count).
+    /// 32-bit document-level structural feature mask (undiluted by body word count).
     pub dense_mask: u32,
 }
 
@@ -97,6 +108,9 @@ pub fn extract_message_ignoring(
     if text.disguised_word.is_none() {
         text.disguised_word = disguised_word(&sender_name);
     }
+    let name_words = extract_display_name_words(&sender.display_name);
+    extend_display_name_slots_ignoring(&mut text.word_slots, &name_words, ignore);
+
     let links = summarize_links(
         &sender,
         msg.auth.proves_author(),
@@ -104,7 +118,7 @@ pub fn extract_message_ignoring(
         html.as_ref(),
         &text,
     );
-    let dense_mask = compute_dense_mask(msg, &sender, html.as_ref(), &links, &text);
+    let dense_mask = compute_dense_mask(msg, &sender, html.as_ref(), &links, &text, &visible_body);
 
     ExtractedMessage {
         sender,
@@ -115,13 +129,14 @@ pub fn extract_message_ignoring(
     }
 }
 
-/// Build the 24-bit document-level dense structural mask for `DMG3`.
+/// Build the 32-bit document-level dense structural mask for `DMG4`.
 fn compute_dense_mask(
     msg: &GuardMessage<'_>,
     sender: &ParsedSender,
     html: Option<&HtmlFacts>,
     links: &LinkSummary,
     text: &TextFacts,
+    visible_body: &str,
 ) -> u32 {
     let mut mask = 0u32;
     let freemail = !sender.registrable.is_empty() && is_freemail_domain(&sender.registrable);
@@ -222,7 +237,105 @@ fn compute_dense_mask(
         mask |= DENSE_EDGE_HELO_OR_PTR;
     }
 
+    if has_affiliate_query_url(html, text) {
+        mask |= DENSE_AFFILIATE_QUERY;
+    }
+    if freemail && (msg.has_list_headers || links.links_outside_sender >= 2) {
+        mask |= DENSE_FREEMAIL_BULK_OR_MULTI_EXT;
+    }
+    if !msg.has_list_headers && has_unsubscribe_prose(visible_body) {
+        mask |= DENSE_UNSUB_PROSE_NO_HEADER;
+    }
+    if msg.has_thread_headers || msg.subject.trim_start().starts_with('[') {
+        mask |= DENSE_THREAD_OR_LIST_TAG;
+    }
+    if has_promo_subject_symbols(msg.subject) {
+        mask |= DENSE_PROMO_SUBJECT_SYMBOLS;
+    }
+    if has_shouting_or_lure_display_name(&sender.display_name) {
+        mask |= DENSE_DISPLAY_NAME_SHOUT_OR_LURE;
+    }
+    let unproven_or_disposable = !msg.auth.proves_author()
+        || freemail
+        || (!sender.registrable.is_empty()
+            && (is_high_abuse_gtld(&sender.registrable)
+                || is_cheap_promo_gtld(&sender.registrable)));
+    if (2..=35).contains(&text.body_word_count)
+        && links.links_outside_sender > 0
+        && !msg.has_thread_headers
+        && unproven_or_disposable
+    {
+        mask |= DENSE_SHORT_UNPROVEN_PITCH;
+    }
+    if !msg.auth.proves_author() && links.links_outside_sender >= 1 {
+        mask |= DENSE_UNVERIFIED_EXTERNAL_LINKS;
+    }
+
     mask
+}
+
+fn has_affiliate_query_url(html: Option<&HtmlFacts>, text: &TextFacts) -> bool {
+    let mut urls = html
+        .iter()
+        .flat_map(|h| h.anchors.iter().map(|a| a.href.as_str()))
+        .chain(text.text_urls.iter().map(String::as_str))
+        .take(40);
+    urls.any(|u| {
+        let lower = u.to_ascii_lowercase();
+        lower.contains("clickid=")
+            || lower.contains("subid=")
+            || lower.contains("aff_id=")
+            || lower.contains("affid=")
+            || lower.contains("offer_id=")
+            || lower.contains("hoplink")
+    })
+}
+
+fn has_unsubscribe_prose(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("unsubscribe")
+        || lower.contains("opt-out")
+        || lower.contains("opt out")
+        || lower.contains("退订")
+        || lower.contains("取消订阅")
+}
+
+fn has_promo_subject_symbols(subject: &str) -> bool {
+    let lower = subject.to_ascii_lowercase();
+    if lower.contains("% off")
+        || lower.contains("% discount")
+        || lower.contains("% bonus")
+        || subject.contains("!!!")
+    {
+        return true;
+    }
+    subject
+        .chars()
+        .any(|c| matches!(c, '🔥' | '💰' | '💎' | '🎰'))
+}
+
+fn has_shouting_or_lure_display_name(display_name: &str) -> bool {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '★' | '☆' | '🔥' | '🎁' | '💰' | '💎' | '🎰' | '%'))
+    {
+        return true;
+    }
+    let mut alpha = 0usize;
+    let mut upper = 0usize;
+    for c in trimmed.chars() {
+        if c.is_alphabetic() {
+            alpha += 1;
+            if c.is_uppercase() {
+                upper += 1;
+            }
+        }
+    }
+    alpha >= 7 && upper * 5 >= alpha * 4
 }
 
 fn has_fake_reply_prefix(subject: &str) -> bool {
@@ -261,11 +374,8 @@ fn has_campaign_id_tag(subject: &str) -> bool {
     let lower = subject.to_ascii_lowercase();
     lower.contains("| id:")
         || lower.contains("| ref:")
-        || lower.contains("id#")
-        || (lower.contains(" | ")
-            && lower
-                .rsplit_once(" | ")
-                .is_some_and(|(_, tail)| tail.chars().filter(char::is_ascii_digit).count() >= 4))
+        || lower.contains("[id:")
+        || lower.contains("campaign#")
 }
 
 fn is_clickbait_subject(subject: &str) -> bool {
@@ -652,7 +762,19 @@ pub fn is_domain_self_consistent_transactional(
     if reg.is_empty() || is_freemail_domain(reg) || is_high_abuse_gtld(reg) || is_bait_domain(reg) {
         return false;
     }
-    if extracted.links.links_outside_sender > 0 {
+    if extracted.links.links_outside_sender > 0
+        || extracted.links.has_b64_or_php_tracker
+        || has_campaign_id_tag(msg.subject)
+        || looks_like_generated_sender(msg.from, &extracted.sender, false)
+    {
+        return false;
+    }
+    if extracted.html.as_ref().is_some_and(|h| {
+        h.images >= 1
+            && extracted.text.body_word_count <= 3
+            && !extracted.links.unique_domains.is_empty()
+            && !h.visible_text.chars().any(|c| c.is_ascii_digit())
+    }) {
         return false;
     }
     // A linked bulk campaign on a promotional TLD can own every link it sends. Let the

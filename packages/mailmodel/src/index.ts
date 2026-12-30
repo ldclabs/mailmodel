@@ -42,7 +42,7 @@ interface WasmExports {
 }
 
 export const VERDICT_VERSION = 1;
-export const ENGINE_REV = 3;
+export const ENGINE_REV = 4;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

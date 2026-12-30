@@ -7,6 +7,7 @@ build-wasm:
 
 build-native:
 	@cargo build --release -p mailmodel-ffi
+	@$(PYTHON) -c 'import json, pathlib, shutil, subprocess, sys; lib = "libmailmodel.dylib" if sys.platform == "darwin" else ("mailmodel.dll" if sys.platform == "win32" else "libmailmodel.so"); tdir = pathlib.Path(json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))["target_directory"]); dst = pathlib.Path("python/mailmodel/src/mailmodel/_native"); dst.mkdir(parents=True, exist_ok=True); shutil.copy2(tdir / "release" / lib, dst / lib)'
 
 build: build-wasm build-native
 	@pnpm -r build

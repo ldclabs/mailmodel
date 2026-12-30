@@ -23,7 +23,7 @@ __all__ = [
 ]
 
 VERDICT_VERSION = 1
-ENGINE_REV = 3
+ENGINE_REV = 4
 
 
 class GuardReason(TypedDict, total=False):
