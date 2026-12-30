@@ -6,13 +6,16 @@ import shutil
 import subprocess
 import sys
 
-from setuptools import setup
+from setuptools import Distribution, setup
 from setuptools.command.build_py import build_py as _build_py
 
 try:
-    from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+    from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
 except ImportError:  # pragma: no cover
-    _bdist_wheel = None
+    try:
+        from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+    except ImportError:  # pragma: no cover
+        _bdist_wheel = None
 
 
 def _lib_filename() -> str:
@@ -51,6 +54,13 @@ def _ensure_native_lib() -> pathlib.Path:
     return dest
 
 
+class BinaryDistribution(Distribution):
+    """Mark distribution as non-pure so native shared libraries land in platlib."""
+
+    def has_ext_modules(self) -> bool:
+        return True
+
+
 class BuildPy(_build_py):
     def run(self) -> None:
         _ensure_native_lib()
@@ -73,4 +83,4 @@ if _bdist_wheel is not None:
     cmdclass["bdist_wheel"] = BdistWheel
 
 
-setup(cmdclass=cmdclass)
+setup(cmdclass=cmdclass, distclass=BinaryDistribution)
