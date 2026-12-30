@@ -1032,7 +1032,7 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Extract normalized sender display-name tokens (`fn:<word>`) for `DMG5` metadata slots.
+/// Extract normalized sender display-name tokens (`fn:<word>`) for `DMG6` metadata slots.
 pub fn extract_display_name_words(display_name: &str) -> Vec<String> {
     let clean_name =
         collapse_spaced_single_cjk(normalize(truncate_utf8(display_name, 256)).to_lowercase());

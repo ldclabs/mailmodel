@@ -30,7 +30,7 @@ __all__ = [
 ]
 
 VERDICT_VERSION = 1
-ENGINE_REV = 8
+ENGINE_REV = 9
 
 MailCategory = Literal[
     "primary",

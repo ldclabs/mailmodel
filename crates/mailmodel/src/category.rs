@@ -1,7 +1,7 @@
 //! Six-way Gmail-style inbox categorization (`Primary`, `Purchases`, `Social`, `Updates`,
 //! `Forums`, `Promotions`), combining RFC 2369/2919/3834 protocol invariants and multilingual
-//! structural grammars with the compact `MMC2` (`49,272`-byte, `16,384`-slot 6-class 4-bit)
-//! residual statistical table (`category_words.bin`).
+//! structural grammars with the compact `MMC3` (`49,272`-byte, `16,384`-slot 6-class 4-bit)
+//! discretely refined residual statistical table (`category_words.bin`).
 
 use crate::html::HtmlFacts;
 use crate::links::{ParsedSender, is_freemail_domain};
@@ -13,7 +13,7 @@ use crate::types::{
 };
 
 /// 4-byte format tag at the start of `category_words.bin`.
-pub const CAT_TABLE_MAGIC: [u8; 4] = *b"MMC2";
+pub const CAT_TABLE_MAGIC: [u8; 4] = *b"MMC3";
 
 /// Number of inbox categories (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`).
 pub const CAT_COUNT: usize = 6;
@@ -39,7 +39,7 @@ pub const CAT_TABLE_HEADER: usize = 8 + CAT_COUNT * 4 + CAT_COUNT * 4 + CAT_CODE
 /// Total byte size of `category_words.bin` (`120 + 16,384 * 3 = 49,272` bytes, ~48.1 KiB).
 pub const CAT_TABLE_BYTES: usize = CAT_TABLE_HEADER + CAT_SLOTS * 3;
 
-/// Embedded `MMC2` 6-class 4-bit quantized residual word/bigram table.
+/// Embedded `MMC3` 6-class 4-bit quantized residual word/bigram table.
 static CAT_TABLE: &[u8; CAT_TABLE_BYTES] = include_bytes!("category_words.bin");
 
 /// Strictly sorted social network and creator community registrable domains.
@@ -138,7 +138,7 @@ pub(crate) fn slots_from_words(
 ) -> Vec<u16> {
     let keep = |w: &str| says_something(w) && !ignore.is_some_and(|skip| skip(w));
 
-    let mut slots = Vec::with_capacity(raw_subj.len() * 2 + raw_body.len().min(192) * 2 + 4);
+    let mut slots = Vec::with_capacity(raw_subj.len() * 3 + raw_body.len().min(192) * 2 + 8);
 
     let local_role = base_local_role(sender_local);
     if (2..=20).contains(&local_role.len())
@@ -179,6 +179,59 @@ pub(crate) fn slots_from_words(
     slots
 }
 
+/// Visit every canonical `(prefix, first, second, slot16)` category feature extracted from a
+/// message so `train-category` can filter multi-sender exact features without duplicating rules.
+pub fn visit_category_features(
+    subject: &str,
+    visible_body: &str,
+    sender_local: &str,
+    ignore: Option<&dyn Fn(&str) -> bool>,
+    mut emit: impl FnMut(&[u8], &str, Option<&str>, u16),
+) {
+    let body_prefix = truncate_utf8(visible_body, CATEGORY_BODY_BYTES);
+    let (raw_subj, raw_body) = tokenize_for_prior(subject, body_prefix);
+    let keep = |w: &str| says_something(w) && !ignore.is_some_and(|skip| skip(w));
+
+    let local_role = base_local_role(sender_local);
+    if (2..=20).contains(&local_role.len())
+        && local_role.bytes().all(|b| b.is_ascii_alphabetic())
+        && !ignore.is_some_and(|skip| skip(local_role))
+    {
+        emit(
+            b"loc:",
+            local_role,
+            None,
+            cat_unigram_slot(b"loc:", local_role),
+        );
+    }
+
+    let mut prev_s: Option<&str> = None;
+    for w in raw_subj.iter().map(String::as_str).filter(|w| keep(w)) {
+        emit(b"s:", w, None, cat_unigram_slot(b"s:", w));
+        if let Some(p) = prev_s {
+            emit(b"sp:", p, Some(w), cat_bigram_slot(b"sp:", p, w));
+        }
+        prev_s = Some(w);
+    }
+
+    let mut prev_b: Option<&str> = None;
+    for (idx, w) in raw_body
+        .iter()
+        .map(String::as_str)
+        .filter(|w| keep(w))
+        .take(256)
+        .enumerate()
+    {
+        emit(b"b:", w, None, cat_unigram_slot(b"b:", w));
+        if idx < 192
+            && let Some(p) = prev_b
+        {
+            emit(b"bp:", p, Some(w), cat_bigram_slot(b"bp:", p, w));
+        }
+        prev_b = Some(w);
+    }
+}
+
 /// Sublinear length damping `1 / sqrt(N + 6)` for 6-class category word/bigram sums.
 #[inline]
 pub fn cat_length_factor(slot_count: usize) -> f32 {
@@ -199,7 +252,7 @@ fn read_f32(table: &[u8], at: usize) -> f32 {
     f32::from_le_bytes([table[at], table[at + 1], table[at + 2], table[at + 3]])
 }
 
-/// Evaluate residual 6-class statistical logits from an explicit `MMC2` byte slice.
+/// Evaluate residual 6-class statistical logits from an explicit `MMC3` byte slice.
 pub fn category_table_logits_from_bytes(table: &[u8], slots: &[u16]) -> [f32; CAT_COUNT] {
     if table.len() != CAT_TABLE_BYTES || table[..4] != CAT_TABLE_MAGIC {
         return [0.0; CAT_COUNT];
@@ -338,13 +391,20 @@ pub fn protocol_and_grammar_logits(
     let service = sec_otp || update_alert || is_sec_or_bill_local || is_devops_domain;
     let promo_deal =
         promo_subject || (promo_body && !order_ship_subj && !sec_otp_subj && !update_subj);
+    let clearly_service_notice =
+        service || is_sec_or_bill_local || is_devops_domain || automated_noreply_footer;
     let digest = newsletter_subj
-        || (newsletter_ed && (is_promo_local || eff_unsub || marketing_footer || unsub_footer));
+        || (newsletter_ed
+            && (is_promo_local
+                || marketing_footer
+                || (!clearly_service_notice && (eff_unsub || unsub_footer))));
     let social_notice = !sec_otp
         && !receipt
         && (has_social_url || social_act || (is_social_domain && (any_list || is_noreply_or_bot)));
     let heavy_marketing_layout = !is_known_correspondent
         && !freemail
+        && !is_noreply_or_bot
+        && !clearly_service_notice
         && !msg.has_thread_headers
         && html.is_some_and(|h| h.images >= 6 && links.total_links >= 10);
     let automated_layout = !is_known_correspondent
@@ -464,8 +524,11 @@ pub fn protocol_and_grammar_logits(
 
     // 4. Bulk / `List-Unsubscribe` baseline: separates commercial/editorial blasts (`Promotions`)
     //    from authenticated transactional/service notices (`Updates`).
-    let has_promo_clue =
-        promo_deal || digest || is_promo_local || marketing_footer || heavy_marketing_layout;
+    let has_promo_clue = promo_deal
+        || digest
+        || is_promo_local
+        || (marketing_footer && !is_noreply_or_bot)
+        || heavy_marketing_layout;
     if eff_unsub && !discussion && !msg.has_thread_headers && !receipt {
         z[PRIMARY] -= 3.0;
         if service || is_devops_domain || (!has_promo_clue && is_noreply_or_bot) {
@@ -703,7 +766,7 @@ pub(crate) fn combine(
     calibrated_assessment(&logits, flags)
 }
 
-/// Five bits per predicted class in the MMC2 flags word. Code zero
+/// Five bits per predicted class in the MMC3 flags word. Code zero
 /// leaves confidence unchanged, including for small training sets.
 pub fn temperature(code: u32) -> f32 {
     1.0 + (code & 31) as f32 / 8.0
@@ -810,6 +873,8 @@ fn is_updates_role_local(base: &str) -> bool {
             | "calendar"
             | "invites"
             | "travel"
+            | "reminder"
+            | "reminders"
     )
 }
 

@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 pub const VERDICT_VERSION: u8 = 1;
 
 /// Monotonic revision of the deterministic rule & statistical policy engine.
-pub const ENGINE_REV: u16 = 8;
+pub const ENGINE_REV: u16 = 9;
 
 /// Origin transport class of a message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,7 +442,7 @@ pub enum MailCategory {
 }
 
 impl MailCategory {
-    /// Ordered list of all 6 inbox categories matching `MMC2` class indices `0..6`.
+    /// Ordered list of all 6 inbox categories matching `MMC3` class indices `0..6`.
     pub const ALL: [Self; 6] = [
         Self::Primary,
         Self::Purchases,

@@ -49,8 +49,8 @@ def main() -> int:
     weights = ROOT / "crates/mailmodel/src/spam_words.bin"
     cat_weights = ROOT / "crates/mailmodel/src/category_words.bin"
     for table, magic, size in (
-        (weights, b"DMG5", 262560),
-        (cat_weights, b"MMC2", 49272),
+        (weights, b"DMG6", 262560),
+        (cat_weights, b"MMC3", 49272),
     ):
         if (not table.is_file() or table.stat().st_size != size
                 or not table.read_bytes().startswith(magic)):

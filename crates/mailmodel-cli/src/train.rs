@@ -1,6 +1,9 @@
-//! Train the two-head `DMG5` (`262,144` packed 4-bit slots) table of spam wording, Top-8
-//! cross-paragraph witness qualification pairs, opening lead-paragraph salience, sliding-window
-//! burst pooling, and 32 document-level dense structural features strictly from public corpora.
+//! Train the two-head `DMG6` heterogeneous bit-width (`229,376` 4+4-bit core slots + `65,536`
+//! 2+2-bit wide low-collision slots = `294,912` dual-head slots in `262,560` bytes) table of spam
+//! wording, morphological affixes, 1-skip syntactic bigrams, Top-8 cross-paragraph witness
+//! qualification pairs, opening lead-paragraph salience, sliding-window burst pooling, and 32
+//! document-level dense structural features strictly from public corpora via joint two-stage
+//! asymmetric quantized coordinate descent.
 //!
 //! ```text
 //! cargo run -p mailmodel-cli --profile fast -- train \
@@ -15,12 +18,17 @@ use mail_model::{
     AssumedAuth, parse_eml,
     policy::{extract_message_ignoring, visible_body},
     prior::{
-        CODEBOOK_LEN, DENSE_LEN, LEAD_WORDS, MAX_BODY_PAIR_WORDS, MAX_WITNESS_PAIRS, SLOTS,
-        TABLE_BYTES, TABLE_HEADER, TABLE_MAGIC, TOP_WITNESSES, UNIGRAM_SLOTS, WINDOW_WORDS,
-        bigram_slot_end, extract_url_path_words, lead_unigram_score_with, length_factor, meta_slot,
-        pair_slot, says_something, select_top_witnesses_with, sender_local_role, slot,
-        unigram_slot_count, window_burst_excess_with, witness_length_factor, witness_pair_slot,
-        witness_slots,
+        CODEBOOK_LEN, CODEBOOK2_LEN, DENSE_LEN, LEAD_WORDS, MAX_AFFIX_BODY_WORDS,
+        MAX_BODY_PAIR_WORDS, MAX_TIER2_BODY_WORDS, MAX_WITNESS_PAIRS, SLOTS, TABLE_BYTES,
+        TABLE_HEADER, TABLE_MAGIC, TIER1_BYTES, TIER1_SLOTS, TIER2_BYTES, TIER2_H2_SCALE,
+        TIER2_H2_SLOTS, TIER2_SKIP_SLOTS, TIER2_SKIP_START, TIER2_SLOTS, TIER2_START,
+        TOP_WITNESSES, UNIGRAM_SLOTS, WINDOW_WORDS, bigram_slot_end, decode_cb2_i16,
+        decode_const_i16, decode_scale_u16, decode_unit_u16, encode_cb2_i16, encode_const_i16,
+        encode_scale_u16, encode_unit_u16, extract_url_path_words, lead_unigram_score_with,
+        length_factor, meta_slot, pair_slot, says_something, select_top_witnesses_with,
+        sender_local_role, skip_pair_slot, slot, tier2_skip_start, tier2_slot_start,
+        tier2_word_slot, unigram_slot_count, window_burst_excess_with, witness_length_factor,
+        witness_pair_slot, witness_slots, word_affixes,
     },
     text::{extract_display_name_words, tokenize_for_prior},
 };
@@ -33,6 +41,7 @@ use std::{
 const DEFAULT_PASSES: usize = 8;
 const RESIDUAL_INTERACTION_PASSES: usize = 6;
 const UNIGRAM_CD_PASSES: usize = 3;
+const TIER2_CD_PASSES: usize = 2;
 const INTERACTION_CD_PASSES: usize = 2;
 const POST_QUANT_CALIBRATION_PASSES: usize = 3;
 const LEARNING_RATE: f32 = 0.15;
@@ -42,17 +51,21 @@ const DEFAULT_DECAY: f32 = 1e-6;
 const DENSE_DECAY: f32 = 1.5e-4;
 const DEFAULT_L1: f32 = 4e-5;
 const BIGRAM_DECAY_MULT: f32 = 30.0;
+const SKIP_DECAY_MULT: f32 = 24.0;
 const DEFAULT_MIN_CAMPAIGNS: u32 = 3;
 const MIN_SPAM_MESSAGES: u32 = 3;
 const MIN_FN_SPAM_MESSAGES: u32 = 6;
 const MIN_FN_CAMPAIGNS: u32 = 5;
 const MIN_BIGRAM_SPAM_MESSAGES: u32 = 14;
 const MIN_BIGRAM_CAMPAIGNS: u32 = 8;
+const MIN_SKIP_SPAM_MESSAGES: u32 = 10;
+const MIN_SKIP_CAMPAIGNS: u32 = 6;
 const MIN_WITNESS_SPAM_MESSAGES: u32 = 8;
 const MIN_WITNESS_CAMPAIGNS: u32 = 5;
 const MIN_UNIGRAM_HAM_MASS: f32 = 2.0;
 const MIN_FN_HAM_MASS: f32 = 4.0;
 const MIN_BIGRAM_HAM_MASS: f32 = 6.0;
+const MIN_SKIP_HAM_MASS: f32 = 5.0;
 const MIN_WITNESS_HAM_MASS: f32 = 3.5;
 const MIN_ABS_WEIGHT: f32 = 0.035;
 const UBIQUITOUS_SPAM_DOMS: u32 = 25;
@@ -63,12 +76,14 @@ const LLOYD_ITERS: usize = 24;
 const WEIGHT_NEW: Weight = Weight::new(1e-6);
 
 /// Asymmetric false-positive tail penalty and Bayesian Gaussian prior + AdaGrad anchor used by
-/// discrete coordinate descent (`Stage A` & `Stage B`), preventing rare `0-ham` tokens from jumping
-/// to extreme MLE centroids while sharpening co-occurring quantized weights against false folds.
+/// joint two-stage discrete coordinate descent (`Stage A` & `Stage B`).
 const CD_HAM_TAIL_BOOST: f32 = 4.2;
 const CD_HAM_TAIL_PIVOT: f32 = 1.8;
 const CD_UNIGRAM_PRIOR_L2: f64 = 0.02;
 const CD_UNIGRAM_ANCHOR_L2: f64 = 0.65;
+const CD_H2_RESIDUAL_PRIOR_L2: f64 = 0.46;
+const CD_TIER2_PRIOR_L2: f64 = 0.04;
+const CD_TIER2_ANCHOR_L2: f64 = 0.45;
 const CD_INTER_PRIOR_L2: f64 = 0.04;
 const CD_INTER_ANCHOR_L2: f64 = 0.70;
 
@@ -78,6 +93,7 @@ enum FeatureKind {
     Unigram,
     DisplayName,
     Bigram,
+    SkipBigram,
 }
 
 struct Source {
@@ -125,22 +141,27 @@ impl Default for TrainConfig {
     }
 }
 
-struct StageAUnigrams {
+struct StageALexical {
     codebook: [f32; CODEBOOK_LEN],
+    cb2_i16: [i16; 3],
+    cb2: [f32; CODEBOOK2_LEN],
     q_unigrams: Vec<u8>,
+    q_t2_meta: Vec<u8>,
     constant: Weight,
     languages: [Weight; LANGUAGES],
     head_weights: Vec<f32>,
 }
 
 struct TrainedHead {
-    constant: f32,
-    win_weight: f32,
-    lead_weight: f32,
-    inter_scale: f32,
+    const_i16: i16,
+    win_u16: u16,
+    lead_u16: u16,
+    inter_scale_u16: u16,
+    cb2_i16: [i16; 3],
     dense: [f32; DENSE_LEN],
     codebook: [f32; CODEBOOK_LEN],
-    q_indices: Vec<u8>,
+    q_tier1: Vec<u8>,
+    q_tier2: Vec<u8>,
 }
 
 pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -198,18 +219,18 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
         sample.subject_norm = String::new();
     }
 
-    // Step 1: Fit & discretely refine Stage-A 4-bit unigrams for both heads so Head 0's quantized
-    // unigram table (`stage_a_gen.codebook`, `stage_a_gen.q_unigrams`) is 100% final before
-    // extracting Top-8 cross-paragraph witness pairs.
-    let stage_a_gen = train_stage_a_unigrams(
+    // Step 1 (Stage A): Jointly fit & discretely refine Tier-1 4-bit core unigrams (`139,264`
+    // slots) and Tier-2A 2-bit morphological affixes / URL-path tokens (`49,152` slots) in one
+    // unified lexical stage so word slots and affix slots never collide or over-boost.
+    let stage_a_gen = train_stage_a_lexical(
         &samples, &allow_pos, &allow_neg, &neg_floor, &cfg, false, &sources,
     );
-    let stage_a_bulk = train_stage_a_unigrams(
+    let stage_a_bulk = train_stage_a_lexical(
         &samples, &allow_pos, &allow_neg, &neg_floor, &cfg, true, &sources,
     );
 
-    // Step 2: Populate exact runtime Top-8 witness pairs `[WITNESS_START..SLOTS)` using Head 0's
-    // final quantized unigram weights, and filter witness slots for multi-campaign stability.
+    // Step 2: Populate exact runtime Top-8 witness pairs `[WITNESS_START..TIER1_SLOTS)` using
+    // Head 0's final quantized Tier-1 unigram weights.
     let witness_pairs_per_sample = populate_witness_pairs(
         &samples,
         &sources,
@@ -220,8 +241,9 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
     );
     let active_eligible = (0..SLOTS).filter(|&i| allow_pos[i] || allow_neg[i]).count();
 
-    // Step 3: Fit residual bigrams, cross-paragraph witness pairs, lead/burst weights, and 32 dense
-    // calibration features, followed by asymmetric-FP discrete coordinate descent & post-CD calibration.
+    // Step 3 (Stage B + C): Jointly fit Tier-1 4-bit adjacent bigrams + Top-8 witness pairs AND
+    // Tier-2B 2-bit 1-skip syntactic bigrams alongside `lead`, `burst`, and 32 `dense` structural
+    // features, refine both tiers via Discrete Coordinate Descent, and calibrate scalar/dense weights.
     let head_gen = finish_head_interactions(
         &samples,
         &witness_pairs_per_sample,
@@ -243,16 +265,20 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let mut table = Vec::with_capacity(TABLE_BYTES);
     table.extend_from_slice(&TABLE_MAGIC);
-    table.extend_from_slice(&head_gen.constant.to_le_bytes());
-    table.extend_from_slice(&head_bulk.constant.to_le_bytes());
-    table.extend_from_slice(&head_gen.win_weight.to_le_bytes());
-    table.extend_from_slice(&head_bulk.win_weight.to_le_bytes());
-    table.extend_from_slice(&head_gen.lead_weight.to_le_bytes());
-    table.extend_from_slice(&head_bulk.lead_weight.to_le_bytes());
-    let scale_gen_u16 = (head_gen.inter_scale * 4096.0).round().clamp(1.0, 65535.0) as u16;
-    let scale_bulk_u16 = (head_bulk.inter_scale * 4096.0).round().clamp(1.0, 65535.0) as u16;
-    table.extend_from_slice(&scale_gen_u16.to_le_bytes());
-    table.extend_from_slice(&scale_bulk_u16.to_le_bytes());
+    table.extend_from_slice(&head_gen.const_i16.to_le_bytes());
+    table.extend_from_slice(&head_bulk.const_i16.to_le_bytes());
+    table.extend_from_slice(&head_gen.win_u16.to_le_bytes());
+    table.extend_from_slice(&head_bulk.win_u16.to_le_bytes());
+    table.extend_from_slice(&head_gen.lead_u16.to_le_bytes());
+    table.extend_from_slice(&head_bulk.lead_u16.to_le_bytes());
+    table.extend_from_slice(&head_gen.inter_scale_u16.to_le_bytes());
+    table.extend_from_slice(&head_bulk.inter_scale_u16.to_le_bytes());
+    for &c2 in &head_gen.cb2_i16 {
+        table.extend_from_slice(&c2.to_le_bytes());
+    }
+    for &c2 in &head_bulk.cb2_i16 {
+        table.extend_from_slice(&c2.to_le_bytes());
+    }
     for &d in &head_gen.dense {
         table.extend_from_slice(&d.to_le_bytes());
     }
@@ -266,10 +292,22 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
         table.extend_from_slice(&c.to_le_bytes());
     }
     assert_eq!(table.len(), TABLE_HEADER);
-    for i in 0..SLOTS {
-        let g = head_gen.q_indices[i] & 0x0F;
-        let b = head_bulk.q_indices[i] & 0x0F;
+
+    // Tier 1: 229,376 bytes (1 packed 4+4-bit byte per dual-head slot).
+    for i in 0..TIER1_SLOTS {
+        let g = head_gen.q_tier1[i] & 0x0F;
+        let b = head_bulk.q_tier1[i] & 0x0F;
         table.push(g | (b << 4));
+    }
+    assert_eq!(table.len(), TABLE_HEADER + TIER1_BYTES);
+
+    // Tier 2: 32,768 bytes (2 packed 2+2-bit dual-head slots per byte = 65,536 slots).
+    for pair_idx in 0..TIER2_BYTES {
+        let i0 = pair_idx * 2;
+        let i1 = i0 + 1;
+        let nib0 = (head_gen.q_tier2[i0] & 0x03) | ((head_bulk.q_tier2[i0] & 0x03) << 2);
+        let nib1 = (head_gen.q_tier2[i1] & 0x03) | ((head_bulk.q_tier2[i1] & 0x03) << 2);
+        table.push(nib0 | (nib1 << 4));
     }
     assert_eq!(table.len(), TABLE_BYTES);
     if table[TABLE_HEADER..].iter().all(|&v| v == 0) {
@@ -277,23 +315,28 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     std::fs::write(&out, &table)?;
 
-    let nz_gen = head_gen.q_indices.iter().filter(|&&q| q != 0).count();
-    let nz_bulk = head_bulk.q_indices.iter().filter(|&&q| q != 0).count();
+    let nz_t1_gen = head_gen.q_tier1.iter().filter(|&&q| q != 0).count();
+    let nz_t2_gen = head_gen.q_tier2.iter().filter(|&&q| q != 0).count();
+    let nz_t1_bulk = head_bulk.q_tier1.iter().filter(|&&q| q != 0).count();
+    let nz_t2_bulk = head_bulk.q_tier2.iter().filter(|&&q| q != 0).count();
     println!(
-        "{} messages, exact features (+{} / -{}), {} eligible slots ({:.1}%), head0 {} weights (const {:.2}, win {:.2}, lead {:.2}), head1 {} weights (const {:.2}, win {:.2}, lead {:.2})",
+        "trained DMG6: {} messages, exact (+{} / -{}), {} / {} eligible slots ({:.1}%), head0 ({}+{} weights, const {:.2}, win {:.2}, lead {:.2}), head1 ({}+{} weights, const {:.2}, win {:.2}, lead {:.2})",
         samples.len(),
         exact_pos,
         exact_neg,
         active_eligible,
+        SLOTS,
         active_eligible as f64 * 100.0 / SLOTS as f64,
-        nz_gen,
-        head_gen.constant,
-        head_gen.win_weight,
-        head_gen.lead_weight,
-        nz_bulk,
-        head_bulk.constant,
-        head_bulk.win_weight,
-        head_bulk.lead_weight,
+        nz_t1_gen,
+        nz_t2_gen,
+        decode_const_i16(head_gen.const_i16),
+        decode_unit_u16(head_gen.win_u16),
+        decode_unit_u16(head_gen.lead_u16),
+        nz_t1_bulk,
+        nz_t2_bulk,
+        decode_const_i16(head_bulk.const_i16),
+        decode_unit_u16(head_bulk.win_u16),
+        decode_unit_u16(head_bulk.lead_u16),
     );
     Ok(())
 }
@@ -396,10 +439,10 @@ fn collect_exact_features(
         .map(String::as_str)
         .collect();
     let mut out =
-        Vec::with_capacity(subj_words.len() * 2 + body_words.len() * 2 + name_words.len());
+        Vec::with_capacity(subj_words.len() * 3 + body_words.len() * 3 + name_words.len());
 
     let affixes = |w: &str| {
-        mail_model::prior::word_affixes(w).map(|[a, b]| {
+        word_affixes(w).map(|[a, b]| {
             [(b"pre:", a), (b"suf:", b)].map(|(prefix, part)| {
                 (
                     fnv64(&[prefix, part.as_bytes()]),
@@ -409,6 +452,8 @@ fn collect_exact_features(
             })
         })
     };
+
+    let mut prev2_s: Option<&str> = None;
     let mut prev_s: Option<&str> = None;
     for &w in &subj_words {
         if let Some(extra) = affixes(w) {
@@ -419,6 +464,11 @@ fn collect_exact_features(
             slot(w, true),
             FeatureKind::Unigram,
         ));
+        out.push((
+            fnv64(&[b"h2s:", w.as_bytes()]),
+            tier2_word_slot(w, true),
+            FeatureKind::DisplayName,
+        ));
         if let Some(p) = prev_s {
             out.push((
                 fnv64(&[b"sp:", p.as_bytes(), b"\x1f", w.as_bytes()]),
@@ -426,12 +476,21 @@ fn collect_exact_features(
                 FeatureKind::Bigram,
             ));
         }
+        if let Some(p2) = prev2_s {
+            out.push((
+                fnv64(&[b"sks:", p2.as_bytes(), b"\x1f", w.as_bytes()]),
+                skip_pair_slot(p2, w, true),
+                FeatureKind::SkipBigram,
+            ));
+        }
+        prev2_s = prev_s;
         prev_s = Some(w);
     }
 
+    let mut prev2_b: Option<&str> = None;
     let mut prev_b: Option<&str> = None;
     for (idx, &w) in body_words.iter().enumerate() {
-        if idx < 32
+        if idx < MAX_AFFIX_BODY_WORDS
             && let Some(extra) = affixes(w)
         {
             out.extend(extra);
@@ -441,6 +500,20 @@ fn collect_exact_features(
             slot(w, false),
             FeatureKind::Unigram,
         ));
+        if idx < MAX_TIER2_BODY_WORDS {
+            out.push((
+                fnv64(&[b"h2b:", w.as_bytes()]),
+                tier2_word_slot(w, false),
+                FeatureKind::DisplayName,
+            ));
+            if let Some(p2) = prev2_b {
+                out.push((
+                    fnv64(&[b"skb:", p2.as_bytes(), b"\x1f", w.as_bytes()]),
+                    skip_pair_slot(p2, w, false),
+                    FeatureKind::SkipBigram,
+                ));
+            }
+        }
         if idx < MAX_BODY_PAIR_WORDS
             && let Some(p) = prev_b
         {
@@ -450,6 +523,7 @@ fn collect_exact_features(
                 FeatureKind::Bigram,
             ));
         }
+        prev2_b = prev_b;
         prev_b = Some(w);
     }
 
@@ -525,7 +599,7 @@ fn weigh(samples: &mut [Sample], given: &[Source]) {
 
 #[derive(Default)]
 struct ExactStat {
-    slot18: u32,
+    slot_id: u32,
     kind: FeatureKind,
     ham_mass: f32,
     spam_msgs: u32,
@@ -549,9 +623,9 @@ fn accumulate_exact_stats(
         let s = &samples[idx];
         let src_w = sources[s.source].weight;
         let dom = s.domain_hash ^ 1;
-        for_each_feature(idx, &mut |h64, s18, kind| {
+        for_each_feature(idx, &mut |h64, slot_id, kind| {
             let st = stats.entry(h64).or_insert_with(|| ExactStat {
-                slot18: s18,
+                slot_id,
                 kind,
                 ..ExactStat::default()
             });
@@ -591,22 +665,27 @@ fn select_stable_slots(
     let stats = accumulate_exact_stats(
         samples,
         sources,
-        (samples.len() * 24).min(640_000),
+        (samples.len() * 28).min(800_000),
         |idx, emit| {
-            for &(h64, s18, kind) in &samples[idx].exact_features {
-                emit(h64, s18, kind);
+            for &(h64, slot_id, kind) in &samples[idx].exact_features {
+                emit(h64, slot_id, kind);
             }
         },
     );
 
     let mut allow_pos = vec![false; SLOTS];
     let mut allow_neg = vec![false; SLOTS];
-    let mut neg_floor = vec![f32::NEG_INFINITY; UNIGRAM_SLOTS];
+    let mut neg_floor = vec![f32::NEG_INFINITY; SLOTS];
     let mut exact_pos = 0usize;
     let mut exact_neg = 0usize;
 
     for st in stats.values() {
         let (req_msgs, req_camp, req_ham_mass) = match st.kind {
+            FeatureKind::SkipBigram => (
+                MIN_SKIP_SPAM_MESSAGES,
+                min_campaigns.max(MIN_SKIP_CAMPAIGNS),
+                MIN_SKIP_HAM_MASS,
+            ),
             FeatureKind::Bigram => (
                 MIN_BIGRAM_SPAM_MESSAGES,
                 min_campaigns.max(MIN_BIGRAM_CAMPAIGNS),
@@ -622,7 +701,7 @@ fn select_stable_slots(
         let pos_ok =
             st.spam_msgs >= req_msgs && st.spam_doms >= req_camp && st.spam_subjs >= req_camp;
         let neg_ok = st.ham_mass >= req_ham_mass;
-        let slot_idx = st.slot18 as usize;
+        let slot_idx = st.slot_id as usize;
         if pos_ok {
             allow_pos[slot_idx] = true;
             exact_pos += 1;
@@ -632,7 +711,8 @@ fn select_stable_slots(
             exact_neg += 1;
         }
         if st.kind != FeatureKind::Bigram
-            && slot_idx < UNIGRAM_SLOTS
+            && st.kind != FeatureKind::SkipBigram
+            && (slot_idx < UNIGRAM_SLOTS || (TIER2_START..TIER2_SKIP_START).contains(&slot_idx))
             && st.spam_doms >= UBIQUITOUS_SPAM_DOMS
             && st.spam_msgs >= UBIQUITOUS_SPAM_MSGS
         {
@@ -643,8 +723,8 @@ fn select_stable_slots(
     (allow_pos, allow_neg, neg_floor, exact_pos, exact_neg)
 }
 
-/// Populate exact runtime Top-8 cross-paragraph witness pairs `[WITNESS_START..SLOTS)` for every
-/// message from Head 0's finalized 4-bit unigram table, enabling multi-campaign eligibility checks.
+/// Populate exact runtime Top-8 cross-paragraph witness pairs `[WITNESS_START..TIER1_SLOTS)` for
+/// every message from Head 0's finalized Tier-1 4-bit unigram table.
 fn populate_witness_pairs(
     samples: &[Sample],
     sources: &[Source],
@@ -686,7 +766,7 @@ fn populate_witness_pairs(
     );
 
     for st in pair_stats.values() {
-        let slot_idx = st.slot18 as usize;
+        let slot_idx = st.slot_id as usize;
         if st.spam_msgs >= MIN_WITNESS_SPAM_MESSAGES
             && st.spam_doms >= MIN_WITNESS_CAMPAIGNS
             && st.spam_subjs >= MIN_WITNESS_CAMPAIGNS
@@ -714,9 +794,6 @@ fn dense_sum(dense: &[Weight; DENSE_LEN], mut mask: u32) -> f32 {
     sum
 }
 
-/// Bits `12` (`DENSE_HEAVY_IMG_GRID`), `23` (`DENSE_SELF_DOMAIN_LINKS`), and `27`
-/// (`DENSE_THREAD_OR_LIST_TAG`) are protective-only (`<= 0.0`) on newsletters, threads, and
-/// first-party notices; the remaining 29 abuse-directional bits are constrained to `>= 0.0`.
 const PROTECTIVE_ONLY_DENSE_BITS: u32 = (1 << 12) | (1 << 23) | (1 << 27);
 
 fn learn_dense(dense: &mut [Weight; DENSE_LEN], mut mask: u32, error: f32) {
@@ -732,9 +809,6 @@ fn learn_dense(dense: &mut [Weight; DENSE_LEN], mut mask: u32, error: f32) {
             if w.value < 0.0 {
                 w.value = 0.0;
             }
-            // Bit 31 (`DENSE_UNVERIFIED_EXTERNAL_LINKS`) only observes explicit DMARC failures
-            // under `AssumedAuth::Pass` training, whereas SDK callers default to `auth=none`;
-            // cap its weight so missing auth headers never inflate wanted-mail scores.
             if bit == 31 && w.value > 0.45 {
                 w.value = 0.45;
             }
@@ -789,12 +863,11 @@ fn compute_head_sample_weights(
     head_weights
 }
 
-/// Contiguous inverted index. Both passes visit rows in the same order, so
-/// coordinate descent sees the same floating point summation order as before.
 struct Postings {
     offsets: Vec<usize>,
     rows: Vec<(u32, f32)>,
 }
+
 impl Postings {
     fn new(len: usize, visit: impl Fn(&mut dyn FnMut(usize, u32, f32))) -> Self {
         let mut offsets = vec![0usize; len + 1];
@@ -810,15 +883,20 @@ impl Postings {
         });
         Self { offsets, rows }
     }
+
     fn get(&self, i: usize) -> &[(u32, f32)] {
         &self.rows[self.offsets[i]..self.offsets[i + 1]]
     }
 }
 
-/// Stage A + Unigram Discrete Coordinate Descent: fit continuous unigrams `[0..UNIGRAM_SLOTS)`,
-/// construct the asymmetric 4-bit (16-level) `asinh` Lloyd-Max codebook, and refine all active
-/// unigram nibbles directly in quantized space under asymmetric false-positive loss.
-fn train_stage_a_unigrams(
+/// Stage A (Full 4-Bit Lexical Table + Zero-Anchored 2-Bit Orthogonal Collision Canceler):
+/// 1. Fit Tier-1 4-bit unigrams (`[0..UNIGRAM_SLOTS)`: words, 4-char affixes, `fn:`, `loc:`, `up:`)
+///    with full 16-level `(1 + w^2)` `asinh` Lloyd-Max and 3 passes of Discrete Coordinate Descent.
+/// 2. Initialize Tier-2A (`[TIER2_START..TIER2_SKIP_START)`: `32,768` orthogonal second-hash slots
+///    `h2s:`/`h2b:`) strictly at `0`, and run 2 passes of Exhaustive 4-Code Discrete Coordinate
+///    Descent with strong zero-prior (`CD_H2_RESIDUAL_PRIOR_L2`) so `h2` activates ONLY where it
+///    cancels Tier-1 hash collisions or 4-bit quantization rounding error without double-counting.
+fn train_stage_a_lexical(
     samples: &[Sample],
     allow_pos: &[bool],
     allow_neg: &[bool],
@@ -826,9 +904,9 @@ fn train_stage_a_unigrams(
     cfg: &TrainConfig,
     bulk_confuser_head: bool,
     sources: &[Source],
-) -> StageAUnigrams {
+) -> StageALexical {
     let head_weights = compute_head_sample_weights(samples, cfg, bulk_confuser_head, sources);
-    let mut weights = vec![WEIGHT_NEW; UNIGRAM_SLOTS];
+    let mut u1_weights = vec![WEIGHT_NEW; UNIGRAM_SLOTS];
     let mut constant = WEIGHT_NEW;
     let mut languages = [WEIGHT_NEW; LANGUAGES];
 
@@ -846,12 +924,13 @@ fn train_stage_a_unigrams(
             let sample_w = head_weights[idx];
             let u_end = unigram_slot_count(&sample.slots);
             let factor = length_factor(u_end);
-            let sum_u: f32 = sample.slots[..u_end]
+
+            let sum_u1: f32 = sample.slots[..u_end]
                 .iter()
-                .map(|&s| weights[s as usize].value)
+                .map(|&s| u1_weights[s as usize].value)
                 .sum();
             let language = &mut languages[sample.language];
-            let log_odds = sum_u * factor + constant.value + LANGUAGE_STRENGTH * language.value;
+            let log_odds = sum_u1 * factor + constant.value + LANGUAGE_STRENGTH * language.value;
             let expected = 1.0 / (1.0 + (-log_odds).exp());
             let error = (expected - f32::from(u8::from(sample.spam))) * sample_w;
 
@@ -860,7 +939,7 @@ fn train_stage_a_unigrams(
                 .filter(|&&s| allow_pos[s as usize] || allow_neg[s as usize])
             {
                 let i = s as usize;
-                let w = &mut weights[i];
+                let w = &mut u1_weights[i];
                 w.learn_with_lr(error * factor + cfg.decay * w.value, LEARNING_RATE);
                 if !allow_pos[i] && w.value > 0.0 {
                     w.value = 0.0;
@@ -871,12 +950,13 @@ fn train_stage_a_unigrams(
                     w.value = neg_floor[i];
                 }
             }
+
             language.learn_with_lr(error * LANGUAGE_STRENGTH, LEARNING_RATE);
             constant.learn_with_lr(error, LEARNING_RATE);
         }
     }
 
-    let raw_unigrams: Vec<f32> = weights
+    let raw_unigrams: Vec<f32> = u1_weights
         .into_iter()
         .enumerate()
         .map(|(i, w)| {
@@ -889,9 +969,24 @@ fn train_stage_a_unigrams(
         .collect();
 
     let (codebook, mut q_unigrams) = quantize_4bit_asymmetric(&raw_unigrams);
+    // Shared 2-bit Tier-2 codebook (`[0.0, -0.46, +0.20, +0.46]`): evaluated at full `1.0` scale
+    // for Stage-B 1-skip syntactic bigrams and at `TIER2_H2_SCALE = 0.75` (`[0.0, -0.345, +0.15, +0.345]`)
+    // for Stage-A `h2` post-quantization collision cancellation.
+    let cb2_i16 = [
+        encode_cb2_i16(-0.46),
+        encode_cb2_i16(0.20),
+        encode_cb2_i16(0.46),
+    ];
+    let cb2 = [
+        0.0,
+        decode_cb2_i16(cb2_i16[0]),
+        decode_cb2_i16(cb2_i16[1]),
+        decode_cb2_i16(cb2_i16[2]),
+    ];
+    let mut q_t2_meta = vec![0u8; TIER2_H2_SLOTS];
+    let zero_h2_anchors = vec![0.0f32; TIER2_H2_SLOTS];
 
-    // Build inverted index over `[0..UNIGRAM_SLOTS)` and run exact discrete coordinate descent!
-    let postings = Postings::new(UNIGRAM_SLOTS, |push| {
+    let u1_postings = Postings::new(UNIGRAM_SLOTS, |push| {
         for (idx, sample) in samples.iter().enumerate() {
             let n = unigram_slot_count(&sample.slots);
             let factor = length_factor(n);
@@ -903,23 +998,37 @@ fn train_stage_a_unigrams(
             }
         }
     });
-    let mut logits: Vec<f32> = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let u_end = unigram_slot_count(&sample.slots);
-        let factor = length_factor(u_end);
-        let mut sum_u = 0.0f32;
-        for &s in &sample.slots[..u_end] {
-            let si = s as usize;
-            sum_u += codebook[usize::from(q_unigrams[si])];
+    let t2_h2_postings = Postings::new(TIER2_H2_SLOTS, |push| {
+        for (idx, sample) in samples.iter().enumerate() {
+            let n = unigram_slot_count(&sample.slots);
+            let t2_start = tier2_slot_start(&sample.slots);
+            let skip_start = tier2_skip_start(&sample.slots);
+            let factor = length_factor(n);
+            for &s in &sample.slots[t2_start..skip_start] {
+                let si = s as usize;
+                if allow_pos[si] || allow_neg[si] {
+                    push(si - TIER2_START, idx as u32, factor);
+                }
+            }
         }
-        logits.push(
-            sum_u * factor + constant.value + LANGUAGE_STRENGTH * languages[sample.language].value,
-        );
-    }
+    });
+
+    let mut logits: Vec<f32> = samples
+        .iter()
+        .map(|sample| {
+            let u_end = unigram_slot_count(&sample.slots);
+            let factor = length_factor(u_end);
+            let sum_u1: f32 = sample.slots[..u_end]
+                .iter()
+                .map(|&s| codebook[usize::from(q_unigrams[s as usize])])
+                .sum();
+            sum_u1 * factor + constant.value + LANGUAGE_STRENGTH * languages[sample.language].value
+        })
+        .collect();
 
     discrete_coordinate_descent(
         0..UNIGRAM_SLOTS,
-        &postings,
+        &u1_postings,
         0,
         samples,
         &head_weights,
@@ -932,25 +1041,52 @@ fn train_stage_a_unigrams(
         &raw_unigrams,
         0,
         &mut q_unigrams,
+        0,
         &mut logits,
         CD_UNIGRAM_PRIOR_L2,
         CD_UNIGRAM_ANCHOR_L2,
         UNIGRAM_CD_PASSES,
     );
 
-    StageAUnigrams {
+    exhaustive_2bit_coordinate_descent(
+        TIER2_START..TIER2_SKIP_START,
+        &t2_h2_postings,
+        TIER2_START,
+        samples,
+        &head_weights,
+        allow_pos,
+        allow_neg,
+        Some(neg_floor),
+        bulk_confuser_head,
+        &cb2,
+        TIER2_H2_SCALE,
+        &zero_h2_anchors,
+        TIER2_START,
+        &mut q_t2_meta,
+        TIER2_START,
+        &mut logits,
+        CD_H2_RESIDUAL_PRIOR_L2,
+        0.0,
+        TIER2_CD_PASSES,
+    );
+
+    StageALexical {
         codebook,
+        cb2_i16,
+        cb2,
         q_unigrams,
+        q_t2_meta,
         constant,
         languages,
         head_weights,
     }
 }
 
-/// Stage B + Stage D: With quantized unigrams frozen, fit residual adjacent bigrams, Top-8
-/// cross-paragraph witness pairs, lead-paragraph salience, sliding-window burst excess, and 32
-/// dense structural weights, then run discrete coordinate descent over `[UNIGRAM_SLOTS..SLOTS)`
-/// and final post-CD scalar/dense calibration.
+/// Stage B (Unified Heterogeneous Interactions) + Stage C (Post-CD Calibration):
+/// With Stage-A quantized lexical tables (`Tier-1 words + Tier-2A affixes/URL-paths`) frozen,
+/// jointly fit Tier-1 4-bit adjacent bigrams + Top-8 cross-paragraph witness pairs AND Tier-2B
+/// 2-bit 1-skip syntactic bigrams alongside `lead`, `burst`, and 32 `dense` structural weights,
+/// refine both interaction tiers via Discrete Coordinate Descent, and calibrate scalar/dense weights.
 fn finish_head_interactions(
     samples: &[Sample],
     witness_pairs: &[Vec<u32>],
@@ -958,33 +1094,44 @@ fn finish_head_interactions(
     allow_neg: &[bool],
     cfg: &TrainConfig,
     bulk_confuser_head: bool,
-    mut stage_a: StageAUnigrams,
+    mut stage_a: StageALexical,
 ) -> TrainedHead {
     let codebook = stage_a.codebook;
-    let mut q_indices = vec![0u8; SLOTS];
-    q_indices[..UNIGRAM_SLOTS].copy_from_slice(&stage_a.q_unigrams);
+    let cb2_i16 = stage_a.cb2_i16;
+    let cb2 = stage_a.cb2;
+    let mut q_tier1 = vec![0u8; TIER1_SLOTS];
+    q_tier1[..UNIGRAM_SLOTS].copy_from_slice(&stage_a.q_unigrams);
+    let mut q_tier2 = vec![0u8; TIER2_SLOTS];
+    q_tier2[..TIER2_H2_SLOTS].copy_from_slice(&stage_a.q_t2_meta);
 
-    // Precompute exact frozen quantized unigram score, lead score, and 24-word burst excess.
+    // Precompute exact frozen Stage-A lexical score (`doc_u = (u1 + t2_h2) * factor`),
+    // lead score, and 24-word burst excess.
     let frozen_u_lead_burst: Vec<(f32, f32, f32)> = samples
         .iter()
         .map(|sample| {
             let u_end = unigram_slot_count(&sample.slots);
+            let t2_start = tier2_slot_start(&sample.slots);
+            let skip_start = tier2_skip_start(&sample.slots);
             let factor = length_factor(u_end);
-            let sum_u: f32 = sample.slots[..u_end]
+            let sum_u1: f32 = sample.slots[..u_end]
                 .iter()
-                .map(|&s| codebook[usize::from(q_indices[s as usize])])
+                .map(|&s| codebook[usize::from(q_tier1[s as usize])])
                 .sum();
-            let doc_u = sum_u * factor;
+            let sum_t2_lex: f32 = sample.slots[t2_start..skip_start]
+                .iter()
+                .map(|&s| cb2[usize::from(q_tier2[(s as usize) - TIER2_START])])
+                .sum();
+            let doc_u = (sum_u1 + sum_t2_lex * TIER2_H2_SCALE) * factor;
             let lead = if sample.body_unigram_seq.len() > LEAD_WORDS {
                 lead_unigram_score_with(&sample.body_unigram_seq, doc_u, |s| {
-                    codebook[usize::from(q_indices[s as usize])]
+                    codebook[usize::from(q_tier1[s as usize])]
                 })
             } else {
                 0.0
             };
             let burst = if sample.body_unigram_seq.len() > WINDOW_WORDS {
                 window_burst_excess_with(&sample.body_unigram_seq, doc_u, |s| {
-                    codebook[usize::from(q_indices[s as usize])]
+                    codebook[usize::from(q_tier1[s as usize])]
                 })
             } else {
                 0.0
@@ -993,8 +1140,9 @@ fn finish_head_interactions(
         })
         .collect();
 
-    let inter_len = SLOTS - UNIGRAM_SLOTS;
+    let inter_len = TIER1_SLOTS - UNIGRAM_SLOTS;
     let mut inter_weights = vec![WEIGHT_NEW; inter_len];
+    let mut skip_weights = vec![WEIGHT_NEW; TIER2_SKIP_SLOTS];
     let mut dense = [WEIGHT_NEW; DENSE_LEN];
     let mut win_weight = Weight {
         value: if bulk_confuser_head { 0.05 } else { 0.25 },
@@ -1019,6 +1167,7 @@ fn finish_head_interactions(
             let sample_w = stage_a.head_weights[idx];
             let u_end = unigram_slot_count(&sample.slots);
             let b_end = bigram_slot_end(&sample.slots);
+            let skip_start = tier2_skip_start(&sample.slots);
             let b_factor = length_factor(u_end);
             let w_slots = &witness_pairs[idx];
             let w_factor = witness_length_factor(w_slots.len());
@@ -1028,6 +1177,10 @@ fn finish_head_interactions(
                 .iter()
                 .map(|&s| inter_weights[(s as usize) - UNIGRAM_SLOTS].value)
                 .sum();
+            let sum_skip: f32 = sample.slots[skip_start..]
+                .iter()
+                .map(|&s| skip_weights[(s as usize) - TIER2_SKIP_START].value)
+                .sum();
             let sum_w: f32 = w_slots
                 .iter()
                 .map(|&s| inter_weights[(s as usize) - UNIGRAM_SLOTS].value)
@@ -1035,7 +1188,7 @@ fn finish_head_interactions(
             let d_sum = dense_sum(&dense, sample.dense_mask);
             let language = &mut stage_a.languages[sample.language];
             let log_odds = doc_u
-                + sum_b * b_factor
+                + (sum_b + sum_skip) * b_factor
                 + sum_w * w_factor
                 + lead_weight.value * lead
                 + win_weight.value * burst
@@ -1055,6 +1208,25 @@ fn finish_head_interactions(
                     error * b_factor + (cfg.decay * BIGRAM_DECAY_MULT) * w.value,
                     INTERACTION_LEARNING_RATE,
                     cfg.l1,
+                );
+                if !allow_pos[si] && w.value > 0.0 {
+                    w.value = 0.0;
+                }
+                if !allow_neg[si] && w.value < 0.0 {
+                    w.value = 0.0;
+                }
+            }
+
+            for &s in sample.slots[skip_start..]
+                .iter()
+                .filter(|&&s| allow_pos[s as usize] || allow_neg[s as usize])
+            {
+                let si = s as usize;
+                let w = &mut skip_weights[si - TIER2_SKIP_START];
+                w.learn_l1(
+                    error * b_factor + (cfg.decay * SKIP_DECAY_MULT) * w.value,
+                    INTERACTION_LEARNING_RATE * 0.85,
+                    cfg.l1 * 1.15,
                 );
                 if !allow_pos[si] && w.value > 0.0 {
                     w.value = 0.0;
@@ -1102,8 +1274,6 @@ fn finish_head_interactions(
         }
     }
 
-    // Fit per-head interaction scale (`inter_scale`) so 4-bit bigram and witness-pair nibbles
-    // match the narrower `[-2.5, +2.0]` residual log-odds range instead of wasting upper centroids.
     let max_pos_inter = inter_weights.iter().map(|w| w.value).fold(0.0f32, f32::max);
     let min_neg_inter = inter_weights.iter().map(|w| w.value).fold(0.0f32, f32::min);
     let cb_max_pos = codebook[CODEBOOK_LEN - 1].max(0.5);
@@ -1111,8 +1281,8 @@ fn finish_head_interactions(
     let raw_scale = (max_pos_inter / cb_max_pos)
         .max(min_neg_inter.abs() / cb_min_neg)
         .clamp(0.18, 0.65);
-    let scale_u16 = (raw_scale * 4096.0).round().clamp(1.0, 65535.0) as u16;
-    let inter_scale = f32::from(scale_u16) / 4096.0;
+    let inter_scale_u16 = encode_scale_u16(raw_scale);
+    let inter_scale = decode_scale_u16(inter_scale_u16);
 
     let inter_anchors: Vec<f32> = inter_weights
         .iter()
@@ -1126,12 +1296,29 @@ fn finish_head_interactions(
             }
         })
         .collect();
+    let skip_anchors: Vec<f32> = skip_weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let si = TIER2_SKIP_START + i;
+            if (allow_pos[si] || allow_neg[si]) && w.value.abs() >= MIN_ABS_WEIGHT {
+                w.value
+            } else {
+                0.0
+            }
+        })
+        .collect();
 
     for (i, &val) in inter_anchors.iter().enumerate() {
         let si = UNIGRAM_SLOTS + i;
         if val != 0.0 {
-            q_indices[si] =
-                nearest_code(&codebook, val / inter_scale, allow_pos[si], allow_neg[si]);
+            q_tier1[si] = nearest_code(&codebook, val / inter_scale, allow_pos[si], allow_neg[si]);
+        }
+    }
+    for (i, &val) in skip_anchors.iter().enumerate() {
+        let si = TIER2_SKIP_START + i;
+        if val != 0.0 {
+            q_tier2[TIER2_H2_SLOTS + i] = nearest_code2(&cb2, val, allow_pos[si], allow_neg[si]);
         }
     }
 
@@ -1155,10 +1342,24 @@ fn finish_head_interactions(
             }
         }
     });
+    let skip_postings = Postings::new(TIER2_SKIP_SLOTS, |push| {
+        for (idx, sample) in samples.iter().enumerate() {
+            let skip_start = tier2_skip_start(&sample.slots);
+            let factor = length_factor(unigram_slot_count(&sample.slots));
+            for &s in &sample.slots[skip_start..] {
+                let si = s as usize;
+                if allow_pos[si] || allow_neg[si] {
+                    push(si - TIER2_SKIP_START, idx as u32, factor);
+                }
+            }
+        }
+    });
+
     let mut logits: Vec<f32> = Vec::with_capacity(samples.len());
     for (idx, sample) in samples.iter().enumerate() {
         let u_end = unigram_slot_count(&sample.slots);
         let b_end = bigram_slot_end(&sample.slots);
+        let skip_start = tier2_skip_start(&sample.slots);
         let b_factor = length_factor(u_end);
         let w_slots = &witness_pairs[idx];
         let w_factor = witness_length_factor(w_slots.len());
@@ -1166,13 +1367,14 @@ fn finish_head_interactions(
 
         let mut sum_b = 0.0f32;
         for &s in &sample.slots[u_end..b_end] {
-            let si = s as usize;
-            sum_b += inter_scale * codebook[usize::from(q_indices[si])];
+            sum_b += inter_scale * codebook[usize::from(q_tier1[s as usize])];
+        }
+        for &s in &sample.slots[skip_start..] {
+            sum_b += cb2[usize::from(q_tier2[(s as usize) - TIER2_START])];
         }
         let mut sum_w = 0.0f32;
         for &s in w_slots {
-            let si = s as usize;
-            sum_w += inter_scale * codebook[usize::from(q_indices[si])];
+            sum_w += inter_scale * codebook[usize::from(q_tier1[s as usize])];
         }
         let d_sum = dense_sum(&dense, sample.dense_mask);
         logits.push(
@@ -1188,7 +1390,7 @@ fn finish_head_interactions(
     }
 
     discrete_coordinate_descent(
-        UNIGRAM_SLOTS..SLOTS,
+        UNIGRAM_SLOTS..TIER1_SLOTS,
         &inter_postings,
         UNIGRAM_SLOTS,
         samples,
@@ -1201,40 +1403,68 @@ fn finish_head_interactions(
         inter_scale,
         &inter_anchors,
         UNIGRAM_SLOTS,
-        &mut q_indices,
+        &mut q_tier1,
+        0,
         &mut logits,
         CD_INTER_PRIOR_L2,
         CD_INTER_ANCHOR_L2,
         INTERACTION_CD_PASSES,
     );
 
+    exhaustive_2bit_coordinate_descent(
+        TIER2_SKIP_START..SLOTS,
+        &skip_postings,
+        TIER2_SKIP_START,
+        samples,
+        &stage_a.head_weights,
+        allow_pos,
+        allow_neg,
+        None,
+        bulk_confuser_head,
+        &cb2,
+        1.0,
+        &skip_anchors,
+        TIER2_SKIP_START,
+        &mut q_tier2,
+        TIER2_START,
+        &mut logits,
+        CD_TIER2_PRIOR_L2,
+        CD_TIER2_ANCHOR_L2,
+        TIER2_CD_PASSES,
+    );
+
     drop(inter_postings);
-    // Final exact post-CD calibration of `(constant, win_weight, lead_weight, dense)` against the
-    // completely frozen 4-bit `q_indices` table.
+    drop(skip_postings);
+
+    // Stage C: Final exact post-CD calibration of `(constant, win_weight, lead_weight, dense)`
+    // against completely frozen quantized Tier-1 (4-bit) and Tier-2 (2-bit) tables.
     let final_fixed: Vec<(f32, f32, f32)> = samples
         .iter()
         .enumerate()
         .map(|(idx, sample)| {
             let u_end = unigram_slot_count(&sample.slots);
             let b_end = bigram_slot_end(&sample.slots);
+            let skip_start = tier2_skip_start(&sample.slots);
             let b_factor = length_factor(u_end);
             let w_slots = &witness_pairs[idx];
             let w_factor = witness_length_factor(w_slots.len());
             let (doc_u, lead, burst) = frozen_u_lead_burst[idx];
-            let sum_b: f32 = sample.slots[u_end..b_end]
+            let mut sum_b: f32 = sample.slots[u_end..b_end]
                 .iter()
-                .map(|&s| inter_scale * codebook[usize::from(q_indices[s as usize])])
+                .map(|&s| inter_scale * codebook[usize::from(q_tier1[s as usize])])
                 .sum();
+            sum_b += sample.slots[skip_start..]
+                .iter()
+                .map(|&s| cb2[usize::from(q_tier2[(s as usize) - TIER2_START])])
+                .sum::<f32>();
             let sum_w: f32 = w_slots
                 .iter()
-                .map(|&s| inter_scale * codebook[usize::from(q_indices[s as usize])])
+                .map(|&s| inter_scale * codebook[usize::from(q_tier1[s as usize])])
                 .sum();
             (doc_u + sum_b * b_factor + sum_w * w_factor, lead, burst)
         })
         .collect();
 
-    // Gently refresh `constant` accumulator for post-CD intercept calibration while keeping `dense`
-    // accumulators smooth so low-frequency structural bits never overshoot.
     stage_a.constant.squares = (stage_a.constant.squares * 0.05).max(1.0);
 
     for _ in 0..POST_QUANT_CALIBRATION_PASSES {
@@ -1242,10 +1472,10 @@ fn finish_head_interactions(
         for &idx in &order {
             let sample = &samples[idx];
             let sample_w = stage_a.head_weights[idx];
-            let (q_words_and_pairs, lead, burst) = final_fixed[idx];
+            let (q_all, lead, burst) = final_fixed[idx];
             let d_sum = dense_sum(&dense, sample.dense_mask);
             let language = &mut stage_a.languages[sample.language];
-            let log_odds = q_words_and_pairs
+            let log_odds = q_all
                 + lead_weight.value * lead
                 + win_weight.value * burst
                 + d_sum
@@ -1281,22 +1511,45 @@ fn finish_head_interactions(
     }
 
     TrainedHead {
-        constant: stage_a.constant.value,
-        win_weight: win_weight.value,
-        lead_weight: lead_weight.value,
-        inter_scale,
+        const_i16: encode_const_i16(stage_a.constant.value),
+        win_u16: encode_unit_u16(win_weight.value),
+        lead_u16: encode_unit_u16(lead_weight.value),
+        inter_scale_u16,
+        cb2_i16,
         dense: dense_out,
         codebook,
-        q_indices,
+        q_tier1,
+        q_tier2,
     }
 }
 
-/// Exact Quantized Discrete Coordinate Descent (`Beating Neural Nets` `train.py` / `rules.c` style)
-/// with Bayesian Gaussian prior (`prior_l2`) and AdaGrad continuous anchor (`anchor_l2`), so
-/// co-occurring 4-bit quantization errors cancel under asymmetric false-positive loss without
-/// inflating rare `0-ham` features.
+fn asymmetric_sample_loss(logit: f32, is_spam: bool, base_w: f32, tail_boost: f32) -> f64 {
+    let bce = if is_spam {
+        if logit >= 0.0 {
+            (-logit).exp().ln_1p()
+        } else {
+            -logit + logit.exp().ln_1p()
+        }
+    } else {
+        let base = if logit >= 0.0 {
+            logit + (-logit).exp().ln_1p()
+        } else {
+            logit.exp().ln_1p()
+        };
+        if logit > CD_HAM_TAIL_PIVOT {
+            let excess = logit - CD_HAM_TAIL_PIVOT;
+            base + 0.5 * tail_boost * excess * excess / (1.0 + 0.25 * excess)
+        } else {
+            base
+        }
+    };
+    f64::from(base_w) * f64::from(bce)
+}
+
+/// Exhaustive 4-Code Discrete Coordinate Descent over a 2-bit Tier-2 partition (`scale == 1.0` for
+/// Stage-A morphological/URL unigrams, `scale == inter_scale` for Stage-B 1-skip bigrams).
 #[allow(clippy::too_many_arguments)]
-fn discrete_coordinate_descent(
+fn exhaustive_2bit_coordinate_descent(
     slot_range: std::ops::Range<usize>,
     postings: &Postings,
     posting_offset: usize,
@@ -1306,11 +1559,12 @@ fn discrete_coordinate_descent(
     allow_neg: &[bool],
     neg_floor: Option<&[f32]>,
     bulk_confuser_head: bool,
-    codebook: &[f32; CODEBOOK_LEN],
+    cb2: &[f32; CODEBOOK2_LEN],
     scale: f32,
     anchors: &[f32],
     anchor_offset: usize,
-    q_indices: &mut [u8],
+    q_tier2: &mut [u8],
+    q_offset: usize,
     logits: &mut [f32],
     prior_l2: f64,
     anchor_l2: f64,
@@ -1321,30 +1575,6 @@ fn discrete_coordinate_descent(
     } else {
         CD_HAM_TAIL_BOOST
     };
-
-    let sample_loss = |logit: f32, is_spam: bool, base_w: f32| -> f64 {
-        let bce = if is_spam {
-            if logit >= 0.0 {
-                (-logit).exp().ln_1p()
-            } else {
-                -logit + logit.exp().ln_1p()
-            }
-        } else {
-            let base = if logit >= 0.0 {
-                logit + (-logit).exp().ln_1p()
-            } else {
-                logit.exp().ln_1p()
-            };
-            if logit > CD_HAM_TAIL_PIVOT {
-                let excess = logit - CD_HAM_TAIL_PIVOT;
-                base + 0.5 * tail_boost * excess * excess / (1.0 + 0.25 * excess)
-            } else {
-                base
-            }
-        };
-        f64::from(base_w) * f64::from(bce)
-    };
-
     let reg_loss = |w: f32, w0: f32| -> f64 {
         let wf = f64::from(w);
         let d = wf - f64::from(w0);
@@ -1361,7 +1591,112 @@ fn discrete_coordinate_descent(
                 continue;
             }
             let w0 = anchors[slot_idx - anchor_offset];
-            let q_cur = usize::from(q_indices[slot_idx]);
+            let q_cur = usize::from(q_tier2[slot_idx - q_offset]);
+            let w_cur = scale * cb2[q_cur];
+            let floor = if !bulk_confuser_head && let Some(nf) = neg_floor {
+                nf[slot_idx]
+            } else {
+                f32::NEG_INFINITY
+            };
+
+            let mut cur_loss = reg_loss(w_cur, w0);
+            for &(s_idx, _) in post {
+                let si = s_idx as usize;
+                cur_loss += asymmetric_sample_loss(
+                    logits[si],
+                    samples[si].spam,
+                    head_weights[si],
+                    tail_boost,
+                );
+            }
+
+            let mut best_q = q_cur;
+            let mut best_loss = cur_loss;
+            for (cand, &c_raw) in cb2.iter().enumerate() {
+                if cand == q_cur {
+                    continue;
+                }
+                let cw = scale * c_raw;
+                if (!allow_pos[slot_idx] && cw > 0.0)
+                    || (!allow_neg[slot_idx] && cw < 0.0)
+                    || cw < floor - 1e-4
+                {
+                    continue;
+                }
+                let dw = cw - w_cur;
+                let mut cand_loss = reg_loss(cw, w0);
+                for &(s_idx, factor) in post {
+                    let si = s_idx as usize;
+                    cand_loss += asymmetric_sample_loss(
+                        logits[si] + dw * factor,
+                        samples[si].spam,
+                        head_weights[si],
+                        tail_boost,
+                    );
+                }
+                if cand_loss + 1e-7 < best_loss {
+                    best_loss = cand_loss;
+                    best_q = cand;
+                }
+            }
+
+            if best_q != q_cur {
+                let dw = scale * cb2[best_q] - w_cur;
+                q_tier2[slot_idx - q_offset] = best_q as u8;
+                for &(s_idx, factor) in post {
+                    logits[s_idx as usize] += dw * factor;
+                }
+            }
+        }
+    }
+}
+
+/// Exact 4-Bit Quantized Discrete Coordinate Descent with Bayesian Gaussian prior (`prior_l2`)
+/// and AdaGrad continuous anchor (`anchor_l2`).
+#[allow(clippy::too_many_arguments)]
+fn discrete_coordinate_descent(
+    slot_range: std::ops::Range<usize>,
+    postings: &Postings,
+    posting_offset: usize,
+    samples: &[Sample],
+    head_weights: &[f32],
+    allow_pos: &[bool],
+    allow_neg: &[bool],
+    neg_floor: Option<&[f32]>,
+    bulk_confuser_head: bool,
+    codebook: &[f32; CODEBOOK_LEN],
+    scale: f32,
+    anchors: &[f32],
+    anchor_offset: usize,
+    q_indices: &mut [u8],
+    q_offset: usize,
+    logits: &mut [f32],
+    prior_l2: f64,
+    anchor_l2: f64,
+    passes: usize,
+) {
+    let tail_boost = if bulk_confuser_head {
+        CD_HAM_TAIL_BOOST * 1.25
+    } else {
+        CD_HAM_TAIL_BOOST
+    };
+    let reg_loss = |w: f32, w0: f32| -> f64 {
+        let wf = f64::from(w);
+        let d = wf - f64::from(w0);
+        0.5 * prior_l2 * wf * wf + 0.5 * anchor_l2 * d * d
+    };
+
+    for _ in 0..passes {
+        for slot_idx in slot_range.clone() {
+            if !allow_pos[slot_idx] && !allow_neg[slot_idx] {
+                continue;
+            }
+            let post = postings.get(slot_idx - posting_offset);
+            if post.is_empty() {
+                continue;
+            }
+            let w0 = anchors[slot_idx - anchor_offset];
+            let q_cur = usize::from(q_indices[slot_idx - q_offset]);
             let w_cur = scale * codebook[q_cur];
 
             let mut grad = prior_l2 * f64::from(w_cur) + anchor_l2 * f64::from(w_cur - w0);
@@ -1373,7 +1708,7 @@ fn discrete_coordinate_descent(
                 let is_spam = samples[si].spam;
                 let sw = head_weights[si];
                 let z = logits[si];
-                cur_loss += sample_loss(z, is_spam, sw);
+                cur_loss += asymmetric_sample_loss(z, is_spam, sw, tail_boost);
 
                 let p = 1.0 / (1.0 + (-z).exp());
                 let mut g = p - f32::from(u8::from(is_spam));
@@ -1432,8 +1767,12 @@ fn discrete_coordinate_descent(
                 let mut cand_loss = reg_loss(cw, w0);
                 for &(s_idx, factor) in post {
                     let si = s_idx as usize;
-                    cand_loss +=
-                        sample_loss(logits[si] + dw * factor, samples[si].spam, head_weights[si]);
+                    cand_loss += asymmetric_sample_loss(
+                        logits[si] + dw * factor,
+                        samples[si].spam,
+                        head_weights[si],
+                        tail_boost,
+                    );
                 }
                 if cand_loss + 1e-7 < best_loss {
                     best_loss = cand_loss;
@@ -1443,7 +1782,7 @@ fn discrete_coordinate_descent(
 
             if best_q != q_cur {
                 let dw = scale * codebook[best_q] - w_cur;
-                q_indices[slot_idx] = best_q as u8;
+                q_indices[slot_idx - q_offset] = best_q as u8;
                 for &(s_idx, factor) in post {
                     logits[s_idx as usize] += dw * factor;
                 }
@@ -1454,7 +1793,7 @@ fn discrete_coordinate_descent(
 
 fn nearest_code(codebook: &[f32; CODEBOOK_LEN], val: f32, allow_pos: bool, allow_neg: bool) -> u8 {
     let mut best_q = 0u8;
-    let mut best_dist = val.abs(); // distance to codebook[0] == 0.0
+    let mut best_dist = val.abs();
     for (q, &c) in codebook.iter().enumerate().skip(1) {
         if (!allow_pos && c > 0.0) || (!allow_neg && c < 0.0) {
             continue;
@@ -1468,13 +1807,24 @@ fn nearest_code(codebook: &[f32; CODEBOOK_LEN], val: f32, allow_pos: bool, allow
     best_q
 }
 
-/// Asymmetric 4-bit (16-entry) `(1 + w^2)`-weighted `asinh` Lloyd-Max quantizer:
-/// - `codebook[0] = 0.0`
-/// - `codebook[1..=5]` = 5 dedicated negative centroids (sorted ascending `< 0`)
-/// - `codebook[6..=15]` = 10 dedicated positive centroids (sorted ascending `> 0`)
-///
-/// Splitting negative and positive budgets guarantees protective ham weights and high-leverage
-/// spam weights never starve each other inside a compact 16-level LUT.
+fn nearest_code2(cb2: &[f32; CODEBOOK2_LEN], val: f32, allow_pos: bool, allow_neg: bool) -> u8 {
+    let mut best_q = 0u8;
+    let mut best_dist = val.abs();
+    for (q, &c) in cb2.iter().enumerate().skip(1) {
+        if (!allow_pos && c > 0.0) || (!allow_neg && c < 0.0) {
+            continue;
+        }
+        let d = (val - c).abs();
+        if d < best_dist {
+            best_dist = d;
+            best_q = q as u8;
+        }
+    }
+    best_q
+}
+
+/// Asymmetric 4-bit (16-entry) `(1 + w^2)`-weighted `asinh` Lloyd-Max quantizer (`0 + 5 neg + 10 pos`),
+/// preserving strong negative protective ham centroids alongside 10 positive spam centroids.
 fn quantize_4bit_asymmetric(weights: &[f32]) -> ([f32; CODEBOOK_LEN], Vec<u8>) {
     const NEG_K: usize = 5;
     const POS_K: usize = 10;
@@ -1528,7 +1878,7 @@ fn fit_lloyd_1d(sorted_vals: &[f32], k_count: usize, fallback: f32) -> Vec<f32> 
             while k + 1 < k_count && val > 0.5 * (centroids[k] + centroids[k + 1]) {
                 k += 1;
             }
-            let imp = 1.0 + f64::from(val) * f64::from(val);
+            let imp = 1.0 + f64::from(val * val);
             sums[k] += imp * f64::from(val);
             mass[k] += imp;
         }

@@ -245,8 +245,8 @@ assert!(!safe_for_agent.spam_flagged);
 - `sdk`: `MessageInput`, `OwnedAttachment`, `TrustContext`, `score`, `score_with_state`, `classify_category`, `sanitize_html`.
 - `eml` *(feature `eml`)*: `parse_eml`, `score_eml`, `score_eml_with_context`, `extract_transport_auth`, `extract_takeout_category_label`, `receiving_hop_reputation`, `each_message`, `SampleVerdict`, `changes`.
 - `policy`: Three-track evaluation pipeline (`evaluate`, `extract_message`, `is_domain_self_consistent_transactional`).
-- `prior`: `DMG5` two-head `262,560`-byte 4-bit packed LUT model (`180,224` unigrams + `49,152` adjacent bigrams + `32,768` Top-8 witness pairs + `2 × 32` dense weights + 28-word lead excess + 24-word burst excess).
-- `category`: `MMC2` 6-way Gmail-style inbox categorization (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`) combining RFC 2369/2919/3834 protocol invariants, multilingual grammars, and a `49,272`-byte 6-class 4-bit residual table.
+- `prior`: `DMG6` (**dMsg Mail Guard**, generation 6 — originated in the local zero-network protection engine of [dMsg](https://dmsg.net/)) two-head `262,560`-byte heterogeneous 4-bit + 2-bit packed LUT model (`229,376` 4+4-bit core unigram/affix/URL-path/bigram/Top-8 witness-pair slots + `65,536` 2+2-bit orthogonal `h2` collision-canceler and 1-skip syntactic bigram slots = `294,912` dual-head slots + `2 × 32` dense weights + 28-word lead excess + 24-word burst excess).
+- `category`: `MMC3` (**MailModel Category**, generation 3) 6-way Gmail-style inbox categorization (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`) combining RFC 2369/2919/3834 protocol invariants, multilingual grammars, and a `49,272`-byte 6-class 4-bit Softmax Discrete-CD residual table.
 - `rules`, `links`, `skeleton`, `text`, `identity`: Deterministic phishing & BEC detectors, Proofpoint/SafeLinks/SES URL unwrapping, UTS #39 confusable domain skeleton (`DomainLook`), and multilingual evasion normalizer.
 - `html`: Single-pass HTML5 allowlist sanitizer (`read_html`, `MailHtml`, `HtmlFacts`).
 - `online`: Salted CRDT per-mailbox spam learner and dedicated privacy-alias profile (`MailGuardStateV1`).

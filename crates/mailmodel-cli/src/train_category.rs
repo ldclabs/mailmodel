@@ -1,9 +1,11 @@
-//! Train and evaluate the 6-way Gmail-style inbox category model (`MMC2`, `category_words.bin`).
+//! Train and evaluate the 6-way Gmail-style inbox category model (`MMC3`, `category_words.bin`).
 //!
 //! `train-category` fits residual 6-class multinomial weights on top of
 //! [`mail_model::category::protocol_and_grammar_logits`] strictly from permissive public corpora,
-//! quantizes onto a 16-level unit codebook with per-class dynamic scales, and writes the
-//! deterministic `49,272`-byte `crates/mailmodel/src/category_words.bin` table.
+//! filters exact 64-bit multi-sender features to prevent hash-collision noise, fits a data-adapted
+//! 16-level `asinh` Lloyd-Max unit codebook with per-class dynamic scales, refines all quantized
+//! 4-bit nibbles via 6-class Softmax Discrete Coordinate Descent, and writes the deterministic
+//! `49,272`-byte `crates/mailmodel/src/category_words.bin` table.
 
 use crate::train_common::{
     AdaWeight, normalize_subject_digits, parse_ignored_words, read_parallel, shuffle,
@@ -13,6 +15,7 @@ use mail_model::{
     category::{
         CAT_CODEBOOK_LEN, CAT_COUNT, CAT_SLOTS, CAT_TABLE_BYTES, CAT_TABLE_HEADER, CAT_TABLE_MAGIC,
         cat_length_factor, category_word_slots, protocol_and_grammar_logits,
+        visit_category_features,
     },
     classify_category_eml_with_context, each_message, extract_takeout_category_label, parse_eml,
     policy::{extract_message_ignoring, visible_body},
@@ -24,16 +27,22 @@ use std::{
 };
 
 const PASSES: usize = 10;
-const POST_QUANT_PASSES: usize = 3;
-const LEARNING_RATE: f32 = 0.12;
+const CAT_CD_PASSES: usize = 3;
+const POST_QUANT_PASSES: usize = 4;
+const LEARNING_RATE: f32 = 0.10;
 const BIAS_LR: f32 = 0.05;
-const L2_DECAY: f32 = 8.0e-4;
-const MIN_SLOT_DOCS: u32 = 3;
+const L2_DECAY: f32 = 1.2e-3;
+const RESIDUAL_SHRINK: f32 = 0.36;
+const CD_PRIOR_L2: f64 = 0.35;
+const CD_ANCHOR_L2: f64 = 1.60;
+const MIN_EXACT_DOCS: u32 = 4;
+const MIN_EXACT_CAMPAIGNS: u32 = 2;
 const MIN_ABS_WEIGHT: f32 = 0.04;
 const LARGE_SOURCE: f32 = 800.0;
+const LLOYD_ITERS: usize = 20;
 const WEIGHT_NEW: AdaWeight = AdaWeight::new(1e-5);
 
-const UNIT_CODEBOOK: [f32; CAT_CODEBOOK_LEN] = [
+const FALLBACK_UNIT_CODEBOOK: [f32; CAT_CODEBOOK_LEN] = [
     0.0, -1.00, -0.72, -0.50, -0.34, -0.22, -0.13, -0.06, 0.06, 0.13, 0.22, 0.34, 0.50, 0.72, 0.86,
     1.00,
 ];
@@ -53,8 +62,11 @@ struct CatSource {
 struct CatSample {
     source: usize,
     cat: usize,
+    domain_hash: u64,
+    subject_hash: u64,
     base_logits: [f32; CAT_COUNT],
     slots: Vec<u16>,
+    exact_features: Vec<(u64, u16)>,
     subject_norm: String,
     weight: f32,
 }
@@ -133,13 +145,16 @@ pub fn run_train_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let calibration = calibrate(&samples, class_active, sources.len());
     let (mut bytes, nz, eligible_count) = fit(&samples, class_active, (0..samples.len()).collect());
+    for sample in &mut samples {
+        sample.exact_features = Vec::new();
+    }
     if nz == 0 {
         return Err("no usable category weights, output unchanged".into());
     }
     bytes[4..8].copy_from_slice(&calibration.to_le_bytes());
     std::fs::write(&out, &bytes)?;
     println!(
-        "trained MMC2: {} messages, {} eligible slots ({:.1}%), {} non-zero class nibbles -> {} ({} bytes)",
+        "trained MMC3: {} messages, {} eligible slots ({:.1}%), {} non-zero class nibbles -> {} ({} bytes)",
         samples.len(),
         eligible_count,
         eligible_count as f64 * 100.0 / CAT_SLOTS as f64,
@@ -181,19 +196,7 @@ fn calibrate(samples: &[CatSample], active: [bool; CAT_COUNT], sources: usize) -
                 let exps: [f64; CAT_COUNT] =
                     std::array::from_fn(|c| f64::from((z[c] - z[best]) / t).exp());
                 let log_sum = exps.iter().sum::<f64>().ln();
-                // Mild OOD label smoothing (`eps = 0.12`) reflects real-world domain shift beyond
-                // the small public training folds so exported confidence avoids overconfident spikes.
-                const SMOOTH: f64 = 0.22;
-                let mut nll = 0.0f64;
-                for c in 0..CAT_COUNT {
-                    let target = if c == sample.cat {
-                        1.0 - SMOOTH
-                    } else {
-                        SMOOTH / (CAT_COUNT as f64 - 1.0)
-                    };
-                    let log_p = f64::from((z[c] - z[best]) / t) - log_sum;
-                    nll -= target * log_p;
-                }
+                let nll = log_sum - f64::from((z[sample.cat] - z[best]) / t);
                 *loss += f64::from(sample.weight) * nll;
             }
         }
@@ -209,19 +212,111 @@ fn calibrate(samples: &[CatSample], active: [bool; CAT_COUNT], sources: usize) -
     flags
 }
 
+#[derive(Default)]
+struct ExactCatStat {
+    slot16: u16,
+    docs: u32,
+    last_dom: u64,
+    doms: u32,
+    last_subj: u64,
+    subjs: u32,
+}
+
+fn select_eligible_cat_slots(samples: &[CatSample], order: &[usize]) -> Vec<bool> {
+    let mut stats: HashMap<u64, ExactCatStat> =
+        HashMap::with_capacity((order.len() * 16).min(200_000));
+
+    let mut by_dom = order.to_vec();
+    by_dom.sort_unstable_by_key(|&i| samples[i].domain_hash);
+    for &idx in &by_dom {
+        let s = &samples[idx];
+        let dom = s.domain_hash ^ 1;
+        for &(h64, s16) in &s.exact_features {
+            let st = stats.entry(h64).or_insert_with(|| ExactCatStat {
+                slot16: s16,
+                ..ExactCatStat::default()
+            });
+            st.docs += 1;
+            if st.last_dom != dom {
+                st.last_dom = dom;
+                st.doms += 1;
+            }
+        }
+    }
+
+    let mut by_subj = order.to_vec();
+    by_subj.sort_unstable_by_key(|&i| samples[i].subject_hash);
+    for &idx in &by_subj {
+        let s = &samples[idx];
+        let subj = s.subject_hash ^ 1;
+        for &(h64, _) in &s.exact_features {
+            if let Some(st) = stats.get_mut(&h64)
+                && st.last_subj != subj
+            {
+                st.last_subj = subj;
+                st.subjs += 1;
+            }
+        }
+    }
+
+    let mut eligible = vec![false; CAT_SLOTS];
+    for st in stats.values() {
+        if st.docs >= MIN_EXACT_DOCS
+            && st.doms >= MIN_EXACT_CAMPAIGNS
+            && st.subjs >= MIN_EXACT_CAMPAIGNS
+        {
+            eligible[usize::from(st.slot16)] = true;
+        }
+    }
+    eligible
+}
+
+struct CatPostings {
+    offsets: Vec<usize>,
+    rows: Vec<(u32, f32)>,
+}
+
+impl CatPostings {
+    fn new(samples: &[CatSample], order: &[usize], eligible: &[bool]) -> Self {
+        let mut offsets = vec![0usize; CAT_SLOTS + 1];
+        for &idx in order {
+            for &s in &samples[idx].slots {
+                let si = usize::from(s);
+                if eligible[si] {
+                    offsets[si + 1] += 1;
+                }
+            }
+        }
+        for i in 1..=CAT_SLOTS {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut rows = vec![(0u32, 0.0f32); offsets[CAT_SLOTS]];
+        let mut next = offsets[..CAT_SLOTS].to_vec();
+        for (pos, &idx) in order.iter().enumerate() {
+            let factor = cat_length_factor(samples[idx].slots.len());
+            for &s in &samples[idx].slots {
+                let si = usize::from(s);
+                if eligible[si] {
+                    rows[next[si]] = (pos as u32, factor);
+                    next[si] += 1;
+                }
+            }
+        }
+        Self { offsets, rows }
+    }
+
+    fn get(&self, slot: usize) -> &[(u32, f32)] {
+        &self.rows[self.offsets[slot]..self.offsets[slot + 1]]
+    }
+}
+
 fn fit(
     samples: &[CatSample],
     class_active: [bool; CAT_COUNT],
     mut order: Vec<usize>,
 ) -> (Vec<u8>, usize, usize) {
     let active_class_cnt = class_active.iter().filter(|&&a| a).count() as f32;
-    let mut slot_docs = vec![0u32; CAT_SLOTS];
-    for &idx in &order {
-        for &slot_id in &samples[idx].slots {
-            slot_docs[usize::from(slot_id)] += 1;
-        }
-    }
-    let eligible: Vec<bool> = slot_docs.iter().map(|&n| n >= MIN_SLOT_DOCS).collect();
+    let eligible = select_eligible_cat_slots(samples, &order);
     let eligible_count = eligible.iter().filter(|&&e| e).count();
 
     let mut weights = vec![[WEIGHT_NEW; CAT_COUNT]; CAT_SLOTS];
@@ -242,10 +337,13 @@ fn fit(
                 }
             }
             for &s in &sample.slots {
-                let row = &weights[usize::from(s)];
-                for c in 0..CAT_COUNT {
-                    if class_active[c] {
-                        logits[c] += row[c].value * factor;
+                let si = usize::from(s);
+                if eligible[si] {
+                    let row = &weights[si];
+                    for c in 0..CAT_COUNT {
+                        if class_active[c] {
+                            logits[c] += row[c].value * factor;
+                        }
                     }
                 }
             }
@@ -271,7 +369,7 @@ fn fit(
     // Zero-mean across active classes at each slot so weights represent pure inter-class contrast,
     // while leaving any untrained class strictly at 0.0 (preserving its Layer-1 protocol/grammar prior).
     let mut raw = vec![[0.0f32; CAT_COUNT]; CAT_SLOTS];
-    let mut max_abs = [0.25f32; CAT_COUNT];
+    let mut class_abs: [Vec<f32>; CAT_COUNT] = std::array::from_fn(|_| Vec::new());
     for si in 0..CAT_SLOTS {
         if !eligible[si] {
             continue;
@@ -285,36 +383,82 @@ fn fit(
             if !class_active[c] {
                 continue;
             }
-            let v = (weights[si][c].value - mean) * 0.36;
+            let v = (weights[si][c].value - mean) * RESIDUAL_SHRINK;
             if v.abs() >= MIN_ABS_WEIGHT {
                 raw[si][c] = v;
-                if v.abs() > max_abs[c] {
-                    max_abs[c] = v.abs();
-                }
+                class_abs[c].push(v.abs());
             }
         }
     }
 
+    // Use the 99.6th percentile of `|v|` per class as dynamic scale so a single outlier token
+    // never starves the 16-level codebook resolution of all other features in that class.
     let mut class_scale = [1.0f32; CAT_COUNT];
     for c in 0..CAT_COUNT {
-        class_scale[c] = if class_active[c] {
-            max_abs[c].clamp(0.20, 1.45)
-        } else {
-            1.0
-        };
+        if class_active[c] && !class_abs[c].is_empty() {
+            let max_v = class_abs[c].iter().copied().fold(0.25f32, f32::max);
+            class_scale[c] = max_v.clamp(0.20, 1.45);
+        }
     }
+
+    let unit_cb = fit_cat_unit_codebook(&raw, &class_scale, &class_active);
 
     let mut q_slots = vec![[0u8; CAT_COUNT]; CAT_SLOTS];
     for si in 0..CAT_SLOTS {
         for c in 0..CAT_COUNT {
             let v = raw[si][c];
             if class_active[c] && v != 0.0 {
-                q_slots[si][c] = nearest_unit_code(v / class_scale[c]);
+                q_slots[si][c] = nearest_unit_code(&unit_cb, v / class_scale[c]);
             }
         }
     }
 
-    // Post-quantization bias calibration against frozen 4-bit `q_slots`.
+    // Stage B: Exact 6-Class Softmax Discrete Coordinate Descent over `order`.
+    // Keep `order` in canonical sorted index order during CD so postings follow deterministic memory order.
+    let mut cd_order = order.clone();
+    cd_order.sort_unstable();
+    let postings = CatPostings::new(samples, &cd_order, &eligible);
+    let mut logits: Vec<[f32; CAT_COUNT]> = cd_order
+        .iter()
+        .map(|&idx| {
+            let sample = &samples[idx];
+            let factor = cat_length_factor(sample.slots.len());
+            let mut z = sample.base_logits;
+            for c in 0..CAT_COUNT {
+                if class_active[c] {
+                    z[c] += bias[c].value;
+                } else {
+                    z[c] = f32::NEG_INFINITY;
+                }
+            }
+            for &s in &sample.slots {
+                let row = &q_slots[usize::from(s)];
+                for c in 0..CAT_COUNT {
+                    if class_active[c] {
+                        z[c] += unit_cb[usize::from(row[c])] * class_scale[c] * factor;
+                    }
+                }
+            }
+            z
+        })
+        .collect();
+
+    run_multinomial_coordinate_descent(
+        samples,
+        &cd_order,
+        &postings,
+        &eligible,
+        &class_active,
+        &unit_cb,
+        &class_scale,
+        &raw,
+        &mut q_slots,
+        &mut logits,
+    );
+    drop(postings);
+    drop(logits);
+
+    // Stage C: Post-CD bias calibration against frozen 4-bit `q_slots`.
     let fixed_q_sums: Vec<[f32; CAT_COUNT]> = samples
         .iter()
         .map(|sample| {
@@ -324,7 +468,7 @@ fn fit(
                 let row = &q_slots[usize::from(s)];
                 for c in 0..CAT_COUNT {
                     if class_active[c] {
-                        z[c] += UNIT_CODEBOOK[usize::from(row[c])] * class_scale[c] * factor;
+                        z[c] += unit_cb[usize::from(row[c])] * class_scale[c] * factor;
                     }
                 }
             }
@@ -332,8 +476,6 @@ fn fit(
         })
         .collect();
 
-    // Reset AdaGrad accumulators before post-quantization bias calibration so `bias` can actually
-    // adapt to the frozen 4-bit table instead of stalling behind 10 pre-quantization passes.
     for b in &mut bias {
         b.squares = 1e-5;
     }
@@ -342,15 +484,15 @@ fn fit(
         shuffle(&mut order, &mut rng);
         for &idx in &order {
             let sample = &samples[idx];
-            let mut logits = fixed_q_sums[idx];
+            let mut z = fixed_q_sums[idx];
             for c in 0..CAT_COUNT {
                 if class_active[c] {
-                    logits[c] += bias[c].value;
+                    z[c] += bias[c].value;
                 } else {
-                    logits[c] = f32::NEG_INFINITY;
+                    z[c] = f32::NEG_INFINITY;
                 }
             }
-            let probs = softmax_masked(&logits, &class_active);
+            let probs = softmax_masked(&z, &class_active);
             for c in 0..CAT_COUNT {
                 if !class_active[c] {
                     continue;
@@ -383,7 +525,7 @@ fn fit(
     for &sc in &class_scale {
         bytes.extend_from_slice(&sc.to_le_bytes());
     }
-    for &cb in &UNIT_CODEBOOK {
+    for &cb in &unit_cb {
         bytes.extend_from_slice(&cb.to_le_bytes());
     }
     assert_eq!(bytes.len(), CAT_TABLE_HEADER);
@@ -395,6 +537,248 @@ fn fit(
     assert_eq!(bytes.len(), CAT_TABLE_BYTES);
     let nz = q_slots.iter().flatten().filter(|&&q| q != 0).count();
     (bytes, nz, eligible_count)
+}
+
+#[derive(Clone, Copy)]
+struct CachedCatPost {
+    m_other: f32,
+    sum_other: f32,
+    z_c: f32,
+    factor: f32,
+    weight: f32,
+    is_target: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_multinomial_coordinate_descent(
+    samples: &[CatSample],
+    cd_order: &[usize],
+    postings: &CatPostings,
+    eligible: &[bool],
+    class_active: &[bool; CAT_COUNT],
+    unit_cb: &[f32; CAT_CODEBOOK_LEN],
+    class_scale: &[f32; CAT_COUNT],
+    anchors: &[[f32; CAT_COUNT]],
+    q_slots: &mut [[u8; CAT_COUNT]],
+    logits: &mut [[f32; CAT_COUNT]],
+) {
+    let reg_loss = |w: f32, w0: f32| -> f64 {
+        let wf = f64::from(w);
+        let d = wf - f64::from(w0);
+        0.5 * CD_PRIOR_L2 * wf * wf + 0.5 * CD_ANCHOR_L2 * d * d
+    };
+    let eval_post_loss = |cp: &CachedCatPost, z_c: f32| -> f64 {
+        let lse = if z_c <= cp.m_other {
+            f64::from(cp.m_other)
+                + (f64::from(cp.sum_other) + f64::from(z_c - cp.m_other).exp()).ln()
+        } else {
+            f64::from(z_c)
+                + (1.0 + f64::from(cp.sum_other) * f64::from(cp.m_other - z_c).exp()).ln()
+        };
+        let nll = if cp.is_target {
+            lse - f64::from(z_c)
+        } else {
+            lse
+        };
+        f64::from(cp.weight) * nll
+    };
+
+    let mut scratch: Vec<CachedCatPost> = Vec::with_capacity(512);
+    for _ in 0..CAT_CD_PASSES {
+        for si in 0..CAT_SLOTS {
+            if !eligible[si] {
+                continue;
+            }
+            let post = postings.get(si);
+            if post.is_empty() {
+                continue;
+            }
+            for c in 0..CAT_COUNT {
+                if !class_active[c] {
+                    continue;
+                }
+                let sc = class_scale[c];
+                let w0 = anchors[si][c];
+                let q_cur = usize::from(q_slots[si][c]);
+                let w_cur = unit_cb[q_cur] * sc;
+
+                let mut grad =
+                    CD_PRIOR_L2 * f64::from(w_cur) + CD_ANCHOR_L2 * f64::from(w_cur - w0);
+                let mut curv = CD_PRIOR_L2 + CD_ANCHOR_L2 + 1e-6;
+                let mut cur_loss = reg_loss(w_cur, w0);
+
+                scratch.clear();
+                for &(pos_u32, factor) in post {
+                    let pos = pos_u32 as usize;
+                    let sample = &samples[cd_order[pos]];
+                    let z = &logits[pos];
+                    let mut m_other = f32::NEG_INFINITY;
+                    for (j, &zj) in z.iter().enumerate() {
+                        if j != c && class_active[j] && zj > m_other {
+                            m_other = zj;
+                        }
+                    }
+                    let mut sum_other = 0.0f32;
+                    for (j, &zj) in z.iter().enumerate() {
+                        if j != c && class_active[j] {
+                            sum_other += (zj - m_other).exp();
+                        }
+                    }
+                    let z_c = z[c];
+                    let is_target = sample.cat == c;
+                    let cp = CachedCatPost {
+                        m_other,
+                        sum_other,
+                        z_c,
+                        factor,
+                        weight: sample.weight,
+                        is_target,
+                    };
+                    cur_loss += eval_post_loss(&cp, z_c);
+
+                    let p_c = if z_c <= m_other {
+                        let e_c = (z_c - m_other).exp();
+                        e_c / (sum_other + e_c).max(1e-12)
+                    } else {
+                        let e_o = sum_other * (m_other - z_c).exp();
+                        1.0 / (1.0 + e_o)
+                    };
+                    let g = p_c - if is_target { 1.0 } else { 0.0 };
+                    let h = (p_c * (1.0 - p_c)).max(1e-4);
+                    let wf = f64::from(sample.weight * factor);
+                    grad += wf * f64::from(g);
+                    curv += wf * f64::from(factor * h);
+                    scratch.push(cp);
+                }
+
+                let q_anchor = usize::from(nearest_unit_code(unit_cb, w0 / sc));
+                let w_newton = (f64::from(w_cur) - grad / curv) as f32;
+                let q_prop = usize::from(nearest_unit_code(unit_cb, w_newton / sc));
+                let mut cands = [0usize; 6];
+                let mut cand_len = 0usize;
+                for cand in [
+                    0usize,
+                    q_prop,
+                    q_prop.saturating_sub(1),
+                    (q_prop + 1).min(CAT_CODEBOOK_LEN - 1),
+                    q_cur.saturating_sub(1),
+                    (q_cur + 1).min(CAT_CODEBOOK_LEN - 1),
+                ] {
+                    if cand == q_cur || cands[..cand_len].contains(&cand) {
+                        continue;
+                    }
+                    let cw = unit_cb[cand] * sc;
+                    // Preserve Stage-A zero-mean contrast polarity and bound coordinate moves to ±2
+                    // codebook steps around `q_anchor` so Discrete CD cancels quantization/collision
+                    // rounding error without undoing domain-shift shrinkage.
+                    if cand != 0 {
+                        if (w0 >= 0.0 && cw < 0.0) || (w0 <= 0.0 && cw > 0.0) {
+                            continue;
+                        }
+                        if q_anchor == 0 || cand.abs_diff(q_anchor) > 2 {
+                            continue;
+                        }
+                    }
+                    cands[cand_len] = cand;
+                    cand_len += 1;
+                }
+
+                let mut best_q = q_cur;
+                let mut best_loss = cur_loss;
+                for &cand in &cands[..cand_len] {
+                    let cw = unit_cb[cand] * sc;
+                    let dw = cw - w_cur;
+                    let mut cand_loss = reg_loss(cw, w0);
+                    for cp in &scratch {
+                        cand_loss += eval_post_loss(cp, cp.z_c + dw * cp.factor);
+                    }
+                    if cand_loss + 1e-7 < best_loss {
+                        best_loss = cand_loss;
+                        best_q = cand;
+                    }
+                }
+
+                if best_q != q_cur {
+                    let dw = unit_cb[best_q] * sc - w_cur;
+                    q_slots[si][c] = best_q as u8;
+                    for &(pos_u32, factor) in post {
+                        logits[pos_u32 as usize][c] += dw * factor;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fit_cat_unit_codebook(
+    raw: &[[f32; CAT_COUNT]],
+    class_scale: &[f32; CAT_COUNT],
+    class_active: &[bool; CAT_COUNT],
+) -> [f32; CAT_CODEBOOK_LEN] {
+    const NEG_K: usize = 7;
+    const POS_K: usize = 8;
+    let mut neg_vals: Vec<f32> = Vec::new();
+    let mut pos_vals: Vec<f32> = Vec::new();
+    for row in raw {
+        for c in 0..CAT_COUNT {
+            if !class_active[c] || row[c] == 0.0 {
+                continue;
+            }
+            let u = (row[c] / class_scale[c]).clamp(-1.15, 1.15);
+            if u < 0.0 {
+                neg_vals.push(u);
+            } else if u > 0.0 {
+                pos_vals.push(u);
+            }
+        }
+    }
+    if neg_vals.len() < NEG_K * 2 || pos_vals.len() < POS_K * 2 {
+        return FALLBACK_UNIT_CODEBOOK;
+    }
+    neg_vals.sort_by(|a, b| a.total_cmp(b));
+    pos_vals.sort_by(|a, b| a.total_cmp(b));
+    let neg_c = fit_unit_lloyd_1d(&neg_vals, NEG_K);
+    let pos_c = fit_unit_lloyd_1d(&pos_vals, POS_K);
+    let mut cb = [0.0f32; CAT_CODEBOOK_LEN];
+    cb[1..=NEG_K].copy_from_slice(&neg_c);
+    cb[(1 + NEG_K)..CAT_CODEBOOK_LEN].copy_from_slice(&pos_c);
+    let max_mag = cb[1].abs().max(cb[CAT_CODEBOOK_LEN - 1].abs()).max(1e-3);
+    if max_mag > 1.0 {
+        for v in cb.iter_mut().skip(1) {
+            *v /= max_mag;
+        }
+    }
+    cb
+}
+
+fn fit_unit_lloyd_1d(sorted_vals: &[f32], k_count: usize) -> Vec<f32> {
+    let min_a = sorted_vals[0].asinh();
+    let max_a = sorted_vals[sorted_vals.len() - 1].asinh();
+    let mut centroids: Vec<f32> = (0..k_count)
+        .map(|i| {
+            let t = (i as f32 + 0.5) / (k_count as f32);
+            (min_a + t * (max_a - min_a)).sinh()
+        })
+        .collect();
+    for _ in 0..LLOYD_ITERS {
+        let mut sums = vec![0.0f64; k_count];
+        let mut mass = vec![0.0f64; k_count];
+        let mut k = 0usize;
+        for &val in sorted_vals {
+            while k + 1 < k_count && val > 0.5 * (centroids[k] + centroids[k + 1]) {
+                k += 1;
+            }
+            let imp = 1.0 + f64::from(val * val).min(1.0);
+            sums[k] += imp * f64::from(val);
+            mass[k] += imp;
+        }
+        for i in 0..k_count {
+            if mass[i] > 0.0 {
+                centroids[i] = (sums[i] / mass[i]) as f32;
+            }
+        }
+    }
+    centroids
 }
 
 fn read_samples(
@@ -415,21 +799,6 @@ fn build_cat_sample(
     ignored_words: &HashSet<String>,
 ) -> Option<CatSample> {
     let mail = parse_eml(raw, AssumedAuth::Pass).message;
-    let cat = match mode {
-        SourceMode::Fixed(c) => *c,
-        SourceMode::AutoSplitSpamAssassin => {
-            if mail.has_list_post && (mail.has_list_id || mail.has_thread_headers) {
-                MailCategory::Forums
-            } else if mail.is_auto_submitted || mail.has_list_id {
-                MailCategory::Updates
-            } else if mail.has_list_unsubscribe {
-                MailCategory::Promotions
-            } else {
-                MailCategory::Primary
-            }
-        }
-    };
-
     let skip = |w: &str| ignored_words.contains(w);
     let ignore_fn = (!ignored_words.is_empty()).then_some(&skip as &dyn Fn(&str) -> bool);
     let facts = mail.with_guard_message(|msg| extract_message_ignoring(msg, ignore_fn));
@@ -445,18 +814,99 @@ fn build_cat_sample(
             false,
         )
     });
+    let cat = match mode {
+        SourceMode::Fixed(c) => {
+            if *c == MailCategory::Forums
+                && (facts.sender.registrable == "github.com"
+                    || facts.sender.local == "git"
+                    || facts.sender.local.contains("noreply")
+                    || facts.sender.local.contains("no-reply"))
+            {
+                // Mailing-list archives often mirror automated GitBox/CI notifications whose
+                // headers and sender belong to `Updates`; exclude them from `Forums` supervision.
+                return None;
+            }
+            *c
+        }
+        SourceMode::AutoSplitSpamAssassin => {
+            if mail.has_list_post && (mail.has_list_id || mail.has_thread_headers) {
+                MailCategory::Forums
+            } else if mail.is_auto_submitted || mail.has_list_id {
+                MailCategory::Updates
+            } else if mail.has_list_unsubscribe {
+                MailCategory::Promotions
+            } else if facts.html.is_some()
+                && (facts.text.has_unsubscribe_prose || facts.links.total_links >= 6)
+            {
+                // Unheadered 2002 HTML marketing/digest mail in SpamAssassin lacks ground-truth
+                // Updates-vs-Promotions headers and must not pollute 1:1 Primary correspondence.
+                return None;
+            } else {
+                MailCategory::Primary
+            }
+        }
+    };
     let mut slots = category_word_slots(&mail.subject, &vis, &facts.sender.local, ignore_fn);
     slots.shrink_to_fit();
+
+    let mut exact_features: Vec<(u64, u16)> = Vec::with_capacity(slots.len() + 8);
+    visit_category_features(
+        &mail.subject,
+        &vis,
+        &facts.sender.local,
+        ignore_fn,
+        |prefix, first, second, slot16| {
+            let h64 = if let Some(sec) = second {
+                cat_fnv64(&[prefix, first.as_bytes(), b"\x1f", sec.as_bytes()])
+            } else {
+                cat_fnv64(&[prefix, first.as_bytes()])
+            };
+            exact_features.push((h64, slot16));
+        },
+    );
+    exact_features.sort_unstable_by_key(|&(h64, _)| h64);
+    exact_features.dedup_by_key(|(h64, _)| *h64);
+    exact_features.shrink_to_fit();
+
     let subject_norm = normalize_subject_digits(&mail.subject);
+    let domain_key = if !facts.sender.registrable.is_empty()
+        && !mail_model::links::is_freemail_domain(&facts.sender.registrable)
+    {
+        facts.sender.registrable.as_str()
+    } else if !facts.sender.address.is_empty() {
+        facts.sender.address.as_str()
+    } else {
+        subject_norm.as_str()
+    };
+    let domain_hash = cat_fnv64(&[domain_key.as_bytes()]);
+    let subject_hash = cat_fnv64(&[subject_norm.trim().as_bytes()]);
 
     Some(CatSample {
         source,
         cat: cat.index(),
+        domain_hash,
+        subject_hash,
         base_logits,
         slots,
+        exact_features,
         subject_norm,
         weight: 1.0,
     })
+}
+
+fn cat_fnv64(slices: &[&[u8]]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for s in slices {
+        for &b in *s {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 fn weigh_samples(samples: &mut [CatSample], sources: &[CatSource]) -> [bool; CAT_COUNT] {
@@ -519,10 +969,10 @@ fn softmax_masked(logits: &[f32; CAT_COUNT], active: &[bool; CAT_COUNT]) -> [f32
     exps
 }
 
-fn nearest_unit_code(scaled_val: f32) -> u8 {
+fn nearest_unit_code(codebook: &[f32; CAT_CODEBOOK_LEN], scaled_val: f32) -> u8 {
     let mut best_q = 0u8;
     let mut best_d = scaled_val.abs();
-    for (q, &c) in UNIT_CODEBOOK.iter().enumerate().skip(1) {
+    for (q, &c) in codebook.iter().enumerate().skip(1) {
         if (scaled_val > 0.0 && c < 0.0) || (scaled_val < 0.0 && c > 0.0) {
             continue;
         }

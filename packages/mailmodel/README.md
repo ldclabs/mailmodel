@@ -1,10 +1,10 @@
 # mailmodel TypeScript / WebAssembly SDK
 
-Zero-dependency TypeScript and JavaScript SDK for **`mailmodel`** — a compact statistical (`DMG5` + `MMC2`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine compiled from Rust to WebAssembly.
+Zero-dependency TypeScript and JavaScript SDK for **`mailmodel`** — a compact statistical (`DMG6` + `MMC3`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine compiled from Rust to WebAssembly (`DMG` = *dMsg Mail Guard*, originating from [dMsg](https://dmsg.net/)'s local zero-network mail guard; `MMC` = *MailModel Category*).
 
 - **Zero runtime dependencies**: Plain ESM + self-contained `.wasm` binary + full TypeScript `.d.ts` declarations.
 - **Universal runtime support**: Runs identically in **Node.js 20+**, **Cloudflare Email Workers**, **Deno**, **Bun**, and **Browsers** (no native C++ addons or `"node:fs"` bundler errors).
-- **Sub-millisecond**: ~0.3 ms median per `.eml` message (RFC 5322 MIME parsing, HTML sanitization, phishing rules, `DMG5` two-head spam scoring, and 6-way inbox categorization included).
+- **Sub-millisecond**: ~0.1–0.3 ms median per `.eml` message (RFC 5322 MIME parsing, HTML sanitization, phishing rules, `DMG6` two-head heterogeneous 4-bit + 2-bit spam scoring, and `MMC3` 6-way inbox categorization included).
 
 ## Installation
 

@@ -36,7 +36,7 @@ interface WasmExports {
 }
 
 export const VERDICT_VERSION = 1;
-export const ENGINE_REV = 8;
+export const ENGINE_REV = 9;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

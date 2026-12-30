@@ -1,35 +1,71 @@
-//! Two-head `DMG5` statistical spam model with `2^18 = 262,144` packed 4-bit dual-head slots,
-//! Top-8 cross-paragraph witness qualification pairs, 28-word lead-paragraph positional salience,
+//! Two-head `DMG6` heterogeneous bit-width statistical spam model (`262,560` bytes, ~256.4 KiB),
+//! combining a **Tier-1 4-bit dual-head core LUT** (`229,376` slots at 1 byte/slot: `163,840` core
+//! lexical, morphological affix, display-name, & URL-path unigrams + `40,960` adjacent bigrams +
+//! `24,576` Top-8 cross-paragraph witness pairs) with a **Tier-2 2-bit dual-head residual &
+//! syntactic LUT** (`65,536` slots packed 2 dual-head slots/byte in `32,768` bytes: `32,768`
+//! orthogonal second-hash collision-cancellation unigrams + `32,768` 1-skip syntactic bigrams),
+//! totaling **`294,912` dual-head feature slots**, plus 28-word opening lead-paragraph salience,
 //! 24-word sliding-window burst pooling, and 32 collision-free document-level dense structural
-//! weights, learned exclusively from public mail corpora via asymmetric quantized coordinate descent.
+//! weights, trained exclusively from public mail corpora via asymmetric quantized coordinate descent.
 //!
-//! Head 0 (`general`, low nibble) scores spam against all wanted mail. Head 1 (`bulk`, high nibble)
-//! acts as a Stage-2 confuser re-check trained to separate commercial/snowshoe spam carrying
-//! `List-Unsubscribe` from legitimate newsletters, mailing lists, and automated service notices.
+//! Head 0 (`general`) scores spam against all wanted mail. Head 1 (`bulk`) acts as a Stage-2
+//! confuser re-check trained to separate commercial/snowshoe spam carrying `List-Unsubscribe` from
+//! legitimate newsletters, mailing lists, and automated service notices.
 
-/// Bits of a slot index (`2^18 = 262,144` dual-head 4-bit slots).
-pub const SLOT_BITS: u32 = 18;
+/// Payload byte budget after the 416-byte header (`2^18 = 262,144` bytes).
+pub const PAYLOAD_BYTES: usize = 1 << 18;
 
-/// Total feature slots in the table (`180,224` unigrams + `49,152` bigrams + `32,768` witness pairs).
-pub const SLOTS: usize = 1 << SLOT_BITS;
+/// Tier-1 Partition 1A: `[0..UNIGRAM_SLOTS)` (`163,840` 4+4-bit slots) holds subject (`s:`), body,
+/// 4-char affixes (`pre:`, `suf:`), display-name (`fn:`), local-role (`loc:`), and URL-path (`up:`) unigrams.
+pub const UNIGRAM_SLOTS: usize = 20 * 8_192;
 
-/// Partition 1: `[0..UNIGRAM_SLOTS)` holds subject, body, display-name (`fn:`), and URL-path (`up:`) unigrams.
-pub const UNIGRAM_SLOTS: usize = 11 * (SLOTS / 16);
+/// Tier-1 Partition 1B: `[UNIGRAM_SLOTS..WITNESS_START)` (`40,960` 4+4-bit slots) holds adjacent
+/// co-occurrence bigrams (`sp:`, `bp:`).
+pub const BIGRAM_SLOTS: usize = 5 * 8_192;
 
-/// Partition 2: `[UNIGRAM_SLOTS..WITNESS_START)` holds adjacent co-occurrence bigrams.
-pub const BIGRAM_SLOTS: usize = 3 * (SLOTS / 16);
-
-/// Start index of Partition 3 (`[WITNESS_START..SLOTS)`), holding Top-8 cross-paragraph witness pairs.
+/// Start index of Tier-1 Partition 1C (`[WITNESS_START..TIER1_SLOTS)`), holding Top-8
+/// cross-paragraph witness qualification pairs.
 pub const WITNESS_START: usize = UNIGRAM_SLOTS + BIGRAM_SLOTS;
 
-/// Number of dedicated long-range witness-pair slots (`32,768`).
-pub const WITNESS_SLOTS: usize = SLOTS - WITNESS_START;
+/// Number of dedicated 4+4-bit long-range witness-pair slots (`24,576`).
+pub const WITNESS_SLOTS: usize = 3 * 8_192;
+
+/// Total 4+4-bit dual-head slots in Tier 1 (`229,376`, stored 1 byte per dual-head slot).
+pub const TIER1_SLOTS: usize = WITNESS_START + WITNESS_SLOTS;
+
+/// Byte length of Tier 1 inside the payload (`229,376` bytes).
+pub const TIER1_BYTES: usize = TIER1_SLOTS;
+
+/// Byte length of Tier 2 inside the payload (`32,768` bytes, packing 2 dual-head 2+2-bit slots/byte).
+pub const TIER2_BYTES: usize = PAYLOAD_BYTES - TIER1_BYTES;
+
+/// Total 2+2-bit dual-head slots in Tier 2 (`65,536`).
+pub const TIER2_SLOTS: usize = TIER2_BYTES * 2;
+
+/// Start slot index of Tier 2 (`229,376`).
+pub const TIER2_START: usize = TIER1_SLOTS;
+
+/// Tier-2 Partition 2A: `[TIER2_START..TIER2_SKIP_START)` (`32,768` 2+2-bit slots) holds
+/// orthogonal second-hash unigrams (`h2s:`, `h2b:`) optimized strictly by post-quantization
+/// discrete coordinate descent to cancel Tier-1 hash collisions and 4-bit rounding residuals.
+pub const TIER2_H2_SLOTS: usize = 4 * 8_192;
+
+/// Start slot index of Tier-2 Partition 2B (`[TIER2_SKIP_START..SLOTS)`).
+pub const TIER2_SKIP_START: usize = TIER2_START + TIER2_H2_SLOTS;
+
+/// Tier-2 Partition 2B: `[TIER2_SKIP_START..SLOTS)` (`32,768` 2+2-bit slots) holds 1-skip
+/// syntactic phrase bigrams (`sks:`, `skb:`), trained jointly in Stage B alongside Tier-1
+/// adjacent bigrams and Top-8 witness pairs.
+pub const TIER2_SKIP_SLOTS: usize = TIER2_SLOTS - TIER2_H2_SLOTS;
+
+/// Total dual-head feature slots across Tier 1 and Tier 2 (`294,912`).
+pub const SLOTS: usize = TIER1_SLOTS + TIER2_SLOTS;
 
 /// Maximum high-leverage unigram witnesses paired across the full message (`C(8, 2) = 28` pairs).
 pub const TOP_WITNESSES: usize = 8;
 
 /// 4-byte format tag at the beginning of `spam_words.bin`.
-pub const TABLE_MAGIC: [u8; 4] = *b"DMG5";
+pub const TABLE_MAGIC: [u8; 4] = *b"DMG6";
 
 /// Number of collision-free, length-invariant document-level dense features per head.
 pub const DENSE_LEN: usize = 32;
@@ -40,8 +76,15 @@ pub const WINDOW_WORDS: usize = 24;
 /// Width (in informative body words) of the opening lead-paragraph salience window.
 pub const LEAD_WORDS: usize = 28;
 
-/// Number of non-linear `f32` quantization centroids per 4-bit head (`codebook[0]` is always `0.0`).
+/// Number of non-linear `f32` quantization centroids per Tier-1 4-bit head (`codebook[0] == 0.0`).
 pub const CODEBOOK_LEN: usize = 16;
+
+/// Number of non-linear quantization centroids per Tier-2 2-bit head (`cb2[0] == 0.0`).
+pub const CODEBOOK2_LEN: usize = 4;
+
+/// Exact binary scale (`3/4 = 0.75`) applied to Tier-2A orthogonal second-hash (`h2`) collision-
+/// cancellation unigrams relative to Tier-2B 1-skip syntactic bigrams (`cb2` at full `1.0` scale).
+pub const TIER2_H2_SCALE: f32 = 0.75;
 
 /// Byte offset of `dense_general` (`[f32; DENSE_LEN]`) after the 32-byte scalar preamble.
 pub const DENSE_GENERAL_OFFSET: usize = 32;
@@ -58,10 +101,10 @@ pub const CB_BULK_OFFSET: usize = CB_GENERAL_OFFSET + CODEBOOK_LEN * 4;
 /// Header byte length: 32-byte preamble + `2 * 32` dense `f32` weights + `2 * 16` `f32` codebooks (`416` B).
 pub const TABLE_HEADER: usize = CB_BULK_OFFSET + CODEBOOK_LEN * 4;
 
-/// Total byte size of `spam_words.bin` (`262,560` bytes, ~256.4 KiB: 1 packed byte per dual-head slot).
-pub const TABLE_BYTES: usize = TABLE_HEADER + SLOTS;
+/// Total byte size of `spam_words.bin` (`262,560` bytes, ~256.4 KiB).
+pub const TABLE_BYTES: usize = TABLE_HEADER + PAYLOAD_BYTES;
 
-/// Embedded two-head 4-bit quantized feature table.
+/// Embedded two-head heterogeneous 4-bit + 2-bit quantized feature table.
 static TABLE: &[u8; TABLE_BYTES] = include_bytes!("spam_words.bin");
 
 /// General threshold for a stranger's message.
@@ -81,10 +124,16 @@ pub const SELF_CONSISTENT_FOLD_FROM: f32 = 9.3;
 /// Reduced threshold applied when the receiving MX seals a newly-registered domain (`< 14` days old).
 pub const NRD_FOLD_FROM: f32 = 3.0;
 
-/// Maximum informative body words paired into adjacent bigrams.
+/// Maximum informative body words paired into Tier-1 adjacent bigrams.
 pub const MAX_BODY_PAIR_WORDS: usize = 384;
 
-/// Extract ordered informative body unigram slots (up to 512) before deduplication, used by
+/// Maximum informative body words projected into Tier-2 orthogonal double-hash & 1-skip bigrams.
+pub const MAX_TIER2_BODY_WORDS: usize = 256;
+
+/// Maximum opening informative body words emitting Tier-2 4-char morphological affixes (`pre:`, `suf:`).
+pub const MAX_AFFIX_BODY_WORDS: usize = 32;
+
+/// Extract ordered informative Tier-1 body unigram slots (up to 512) before deduplication, used by
 /// [`lead_unigram_score_with`] and [`window_burst_excess_with`].
 pub fn body_unigram_slots_ignoring(
     body: &[impl AsRef<str>],
@@ -99,18 +148,21 @@ pub fn body_unigram_slots_ignoring(
         .collect()
 }
 
-/// Extract sorted, deduplicated unigram and adjacent-bigram slots from subject and body tokens.
+/// Extract sorted, deduplicated Tier-1 (4-bit lexical unigrams & adjacent bigrams) and Tier-2
+/// (2-bit 4-char morphological affixes & 1-skip syntactic bigrams) feature slots.
 pub fn word_slots_ignoring(
     subject: &[impl AsRef<str>],
     body: &[impl AsRef<str>],
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<u32> {
     let keep = |word: &str| says_something(word) && !ignore.is_some_and(|skip| skip(word));
-    let mut slots = Vec::with_capacity(subject.len() * 2 + body.len().min(384) * 2 + 16);
+    let mut slots = Vec::with_capacity(subject.len() * 3 + body.len().min(384) * 3 + 16);
 
+    let mut prev2_subj: Option<&str> = None;
     let mut prev_subj: Option<&str> = None;
     for word in subject.iter().map(AsRef::as_ref).filter(|w| keep(w)) {
         slots.push(slot(word, true));
+        slots.push(tier2_word_slot(word, true));
         if let Some([start, end]) = word_affixes(word) {
             slots.push(meta_slot(b"pre:", start));
             slots.push(meta_slot(b"suf:", end));
@@ -118,9 +170,14 @@ pub fn word_slots_ignoring(
         if let Some(prev) = prev_subj {
             slots.push(pair_slot(prev, word, true));
         }
+        if let Some(prev2) = prev2_subj {
+            slots.push(skip_pair_slot(prev2, word, true));
+        }
+        prev2_subj = prev_subj;
         prev_subj = Some(word);
     }
 
+    let mut prev2_body: Option<&str> = None;
     let mut prev_body: Option<&str> = None;
     for (idx, word) in body
         .iter()
@@ -129,7 +186,13 @@ pub fn word_slots_ignoring(
         .enumerate()
     {
         slots.push(slot(word, false));
-        if idx < 32
+        if idx < MAX_TIER2_BODY_WORDS {
+            slots.push(tier2_word_slot(word, false));
+            if let Some(prev2) = prev2_body {
+                slots.push(skip_pair_slot(prev2, word, false));
+            }
+        }
+        if idx < MAX_AFFIX_BODY_WORDS
             && let Some([start, end]) = word_affixes(word)
         {
             slots.push(meta_slot(b"pre:", start));
@@ -140,6 +203,7 @@ pub fn word_slots_ignoring(
         {
             slots.push(pair_slot(prev, word, false));
         }
+        prev2_body = prev_body;
         prev_body = Some(word);
     }
 
@@ -191,8 +255,9 @@ pub fn sender_local_role(local: &str) -> Option<&str> {
         .then_some(base)
 }
 
-/// Merge sender display-name (`fn:`), sender local-part (`loc:`), and URL-path (`up:`) metadata
-/// unigram slots into an existing sorted `slots` vector while maintaining sorted deduplicated order.
+/// Merge sender display-name (`fn:` -> Tier 1), sender local-part (`loc:` -> Tier 1), and
+/// URL-path (`up:` -> Tier 2) metadata slots into an existing sorted `slots` vector while
+/// maintaining sorted deduplicated order.
 pub fn extend_metadata_slots_ignoring(
     slots: &mut Vec<u32>,
     name_words: &[String],
@@ -237,25 +302,24 @@ pub fn extend_display_name_slots_ignoring(
 }
 
 /// Stable Latin character n-grams for longer terms. CJK bi- and trigrams
-/// already come from the tokenizer. Limit high frequency prose to the lead.
+/// already come from the tokenizer.
 pub fn word_affixes(word: &str) -> Option<[&str; 2]> {
     ((8..=26).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphabetic()))
         .then(|| [&word[..4], &word[word.len() - 4..]])
 }
 
-/// The slot of a single word in the subject (`in_subject == true`) or body (`false`).
+/// Tier-1 4-bit slot (`[0..UNIGRAM_SLOTS)`) of a single word in the subject (`true`) or body (`false`).
 pub fn slot(word: &str, in_subject: bool) -> u32 {
     let prefix: &[u8] = if in_subject { b"s:" } else { b"" };
     hash_slices(&[prefix, canonical_word(word).as_bytes()]) % (UNIGRAM_SLOTS as u32)
 }
 
-/// The unigram slot of a generalizable metadata token (`b"fn:"` display name or `b"up:"` URL path).
+/// Tier-1 4-bit slot (`[0..UNIGRAM_SLOTS)`) of a sender identity token (`b"fn:"` or `b"loc:"`).
 pub fn meta_slot(prefix: &[u8], word: &str) -> u32 {
     hash_slices(&[prefix, canonical_word(word).as_bytes()]) % (UNIGRAM_SLOTS as u32)
 }
 
-/// The slot of an adjacent word pair (co-occurrence bigram) in the subject or body,
-/// mapped into `[UNIGRAM_SLOTS..WITNESS_START)`.
+/// Tier-1 4-bit slot (`[UNIGRAM_SLOTS..WITNESS_START)`) of an adjacent word pair.
 pub fn pair_slot(first: &str, second: &str, in_subject: bool) -> u32 {
     let prefix: &[u8] = if in_subject { b"sp:" } else { b"bp:" };
     let a = canonical_word(first);
@@ -264,8 +328,7 @@ pub fn pair_slot(first: &str, second: &str, in_subject: bool) -> u32 {
         + (hash_slices(&[prefix, a.as_bytes(), b"\x1f", b.as_bytes()]) % (BIGRAM_SLOTS as u32))
 }
 
-/// The slot of a canonical cross-paragraph witness pair `(slot_a < slot_b)`, mapped into
-/// `[WITNESS_START..SLOTS)` so witness interactions never collide with unigrams or adjacent bigrams.
+/// Tier-1 4-bit slot (`[WITNESS_START..TIER1_SLOTS)`) of a canonical cross-paragraph witness pair.
 pub fn witness_pair_slot(slot_a: u32, slot_b: u32) -> u32 {
     let (lo, hi) = if slot_a <= slot_b {
         (slot_a, slot_b)
@@ -274,6 +337,24 @@ pub fn witness_pair_slot(slot_a: u32, slot_b: u32) -> u32 {
     };
     (WITNESS_START as u32)
         + (hash_slices(&[b"wp:", &lo.to_le_bytes(), &hi.to_le_bytes()]) % (WITNESS_SLOTS as u32))
+}
+
+/// Tier-2 2-bit orthogonal second-hash slot (`[TIER2_START..TIER2_SKIP_START)`) of a word,
+/// refined strictly by post-quantization discrete coordinate descent to cancel Tier-1 hash collisions.
+pub fn tier2_word_slot(word: &str, in_subject: bool) -> u32 {
+    let prefix: &[u8] = if in_subject { b"h2s:" } else { b"h2b:" };
+    (TIER2_START as u32)
+        + (hash_slices_alt(&[prefix, canonical_word(word).as_bytes()]) % (TIER2_H2_SLOTS as u32))
+}
+
+/// Tier-2 2-bit 1-skip syntactic bigram slot (`[TIER2_SKIP_START..SLOTS)`), pairing `(w[t], w[t+2])`.
+pub fn skip_pair_slot(first: &str, second: &str, in_subject: bool) -> u32 {
+    let prefix: &[u8] = if in_subject { b"sks:" } else { b"skb:" };
+    let a = canonical_word(first);
+    let b = canonical_word(second);
+    (TIER2_SKIP_START as u32)
+        + (hash_slices_alt(&[prefix, a.as_bytes(), b"\x1f", b.as_bytes()])
+            % (TIER2_SKIP_SLOTS as u32))
 }
 
 /// A message contributes once per hashed pair slot, even when distinct pairs collide.
@@ -325,20 +406,44 @@ pub(crate) fn hash_slices(parts: &[&[u8]]) -> u32 {
     hash
 }
 
+/// Statistically independent second hash family for Tier-2 double-hashing & skip-bigrams.
+pub(crate) fn hash_slices_alt(parts: &[&[u8]]) -> u32 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    for part in parts {
+        for &byte in *part {
+            h = (h ^ u64::from(byte)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h as u32
+}
+
 /// Numbers and random identifiers are different in every message. Digits have become zeros here.
 pub fn says_something(word: &str) -> bool {
     word.chars().any(char::is_alphabetic)
         && !(word.contains('0') && word.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
 }
 
-/// Count of unigram slots (`[0..UNIGRAM_SLOTS)`) in a sorted `slots` slice.
+/// Count of Tier-1 unigram slots (`[0..UNIGRAM_SLOTS)`) in a sorted `slots` slice.
 pub fn unigram_slot_count(sorted_slots: &[u32]) -> usize {
     sorted_slots.partition_point(|&s| (s as usize) < UNIGRAM_SLOTS)
 }
 
-/// End index of adjacent bigram slots (`[UNIGRAM_SLOTS..WITNESS_START)`) in a sorted `slots` slice.
+/// End index of Tier-1 adjacent bigram slots (`[UNIGRAM_SLOTS..WITNESS_START)`) in a sorted `slots` slice.
 pub fn bigram_slot_end(sorted_slots: &[u32]) -> usize {
     sorted_slots.partition_point(|&s| (s as usize) < WITNESS_START)
+}
+
+/// Start index of Tier-2 2-bit slots (`[TIER2_START..SLOTS)`) in a sorted `slots` slice.
+pub fn tier2_slot_start(sorted_slots: &[u32]) -> usize {
+    sorted_slots.partition_point(|&s| (s as usize) < TIER2_START)
+}
+
+/// Start index of Tier-2 1-skip bigram slots (`[TIER2_SKIP_START..SLOTS)`) in a sorted `slots` slice.
+pub fn tier2_skip_start(sorted_slots: &[u32]) -> usize {
+    sorted_slots.partition_point(|&s| (s as usize) < TIER2_SKIP_START)
 }
 
 /// Sublinear length normalization `1 / sqrt(max(N, 10))` so short 5-15 word spam pitches retain
@@ -352,7 +457,7 @@ pub fn witness_length_factor(pair_count: usize) -> f32 {
     0.55 / ((pair_count + 4) as f32).sqrt()
 }
 
-/// Select up to [`TOP_WITNESSES`] (`8`) active unigram slots with largest `|weight| >= 0.70`
+/// Select up to [`TOP_WITNESSES`] (`8`) active Tier-1 unigram slots with largest `|weight| >= 0.70`
 /// (breaking ties deterministically by smaller `slot_id`), then sort the chosen slot IDs ascending.
 pub fn select_top_witnesses_with<F: Fn(u32) -> f32>(
     unigram_slots: &[u32],
@@ -371,7 +476,6 @@ pub fn select_top_witnesses_with<F: Fn(u32) -> f32>(
             len += 1;
             continue;
         }
-        // Find current weakest entry (smallest `aw`, or largest `slot` on exact tie).
         let mut min_idx = 0usize;
         for i in 1..TOP_WITNESSES {
             if top[i].0 < top[min_idx].0
@@ -454,6 +558,65 @@ pub fn window_burst_excess_with<F: Fn(u32) -> f32>(
     (peak - doc_unigram_score.max(3.6)).max(0.0)
 }
 
+/// Fixed-point preamble codecs shared between training and runtime evaluation.
+#[inline]
+pub fn encode_const_i16(v: f32) -> i16 {
+    (v * 1024.0)
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+#[inline]
+pub fn decode_const_i16(raw: i16) -> f32 {
+    f32::from(raw) / 1024.0
+}
+
+#[inline]
+pub fn encode_unit_u16(v: f32) -> u16 {
+    (v * 16384.0).round().clamp(0.0, f32::from(u16::MAX)) as u16
+}
+
+#[inline]
+pub fn decode_unit_u16(raw: u16) -> f32 {
+    f32::from(raw) / 16384.0
+}
+
+#[inline]
+pub fn encode_scale_u16(v: f32) -> u16 {
+    (v * 4096.0).round().clamp(1.0, f32::from(u16::MAX)) as u16
+}
+
+#[inline]
+pub fn decode_scale_u16(raw: u16) -> f32 {
+    if raw == 0 {
+        1.0
+    } else {
+        f32::from(raw) / 4096.0
+    }
+}
+
+#[inline]
+pub fn encode_cb2_i16(v: f32) -> i16 {
+    (v * 2048.0)
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+#[inline]
+pub fn decode_cb2_i16(raw: i16) -> f32 {
+    f32::from(raw) / 2048.0
+}
+
+#[inline]
+fn read_i16(table: &[u8], at: usize) -> i16 {
+    i16::from_le_bytes([table[at], table[at + 1]])
+}
+
+#[inline]
+fn read_u16(table: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([table[at], table[at + 1]])
+}
+
 #[inline]
 fn read_f32(table: &[u8], at: usize) -> f32 {
     f32::from_le_bytes([table[at], table[at + 1], table[at + 2], table[at + 3]])
@@ -468,6 +631,16 @@ fn load_codebook(table: &[u8], base: usize) -> [f32; CODEBOOK_LEN] {
     cb
 }
 
+#[inline]
+fn load_codebook2(table: &[u8], base: usize) -> [f32; CODEBOOK2_LEN] {
+    [
+        0.0,
+        decode_cb2_i16(read_i16(table, base)),
+        decode_cb2_i16(read_i16(table, base + 2)),
+        decode_cb2_i16(read_i16(table, base + 4)),
+    ]
+}
+
 fn dense_dot(table: &[u8], base: usize, mut mask: u32) -> f32 {
     let mut sum = 0.0f32;
     while mask != 0 {
@@ -478,17 +651,7 @@ fn dense_dot(table: &[u8], base: usize, mut mask: u32) -> f32 {
     sum
 }
 
-#[inline]
-fn read_inter_scale(table: &[u8], at: usize) -> f32 {
-    let raw = u16::from_le_bytes([table[at], table[at + 1]]);
-    if raw == 0 {
-        1.0
-    } else {
-        f32::from(raw) / 4096.0
-    }
-}
-
-/// Evaluate `(general_log_odds, bulk_confuser_log_odds)` against an explicit `DMG5` byte slice.
+/// Evaluate `(general_log_odds, bulk_confuser_log_odds)` against an explicit `DMG6` byte slice.
 pub fn spam_scores_full_from_bytes(
     table: &[u8],
     slots: &[u32],
@@ -498,49 +661,52 @@ pub fn spam_scores_full_from_bytes(
     if table.len() != TABLE_BYTES || table[..4] != TABLE_MAGIC {
         return (f32::NEG_INFINITY, f32::NEG_INFINITY);
     }
-    let const_general = read_f32(table, 4);
-    let const_bulk = read_f32(table, 8);
-    let win_general = read_f32(table, 12);
-    let win_bulk = read_f32(table, 16);
-    let lead_general = read_f32(table, 20);
-    let lead_bulk = read_f32(table, 24);
-    let inter_scale_gen = read_inter_scale(table, 28);
-    let inter_scale_bulk = read_inter_scale(table, 30);
+    let const_general = decode_const_i16(read_i16(table, 4));
+    let const_bulk = decode_const_i16(read_i16(table, 6));
+    let win_general = decode_unit_u16(read_u16(table, 8));
+    let win_bulk = decode_unit_u16(read_u16(table, 10));
+    let lead_general = decode_unit_u16(read_u16(table, 12));
+    let lead_bulk = decode_unit_u16(read_u16(table, 14));
+    let inter_scale_gen = decode_scale_u16(read_u16(table, 16));
+    let inter_scale_bulk = decode_scale_u16(read_u16(table, 18));
+    let cb2_gen = load_codebook2(table, 20);
+    let cb2_bulk = load_codebook2(table, 26);
 
     let cb_gen = load_codebook(table, CB_GENERAL_OFFSET);
     let cb_bulk = load_codebook(table, CB_BULK_OFFSET);
-    let packed_slots = &table[TABLE_HEADER..];
+    let tier1_bytes = &table[TABLE_HEADER..TABLE_HEADER + TIER1_BYTES];
+    let tier2_bytes = &table[TABLE_HEADER + TIER1_BYTES..];
 
     let unigram_end = unigram_slot_count(slots);
     let bigram_end = bigram_slot_end(slots);
+    let tier2_start = tier2_slot_start(slots);
+    let skip_start = tier2_skip_start(slots);
     let factor = length_factor(unigram_end);
 
     let mut u_gen = 0.0f32;
     let mut u_bulk = 0.0f32;
     for &s in &slots[..unigram_end] {
-        let packed = packed_slots[(s as usize) & (SLOTS - 1)];
-        let q_g = usize::from(packed & 0x0F);
-        let q_b = usize::from(packed >> 4);
-        u_gen += cb_gen[q_g];
-        u_bulk += cb_bulk[q_b];
+        let packed = tier1_bytes[s as usize];
+        u_gen += cb_gen[usize::from(packed & 0x0F)];
+        u_bulk += cb_bulk[usize::from(packed >> 4)];
     }
 
     let mut b_gen = 0.0f32;
     let mut b_bulk = 0.0f32;
     for &s in &slots[unigram_end..bigram_end] {
-        let packed = packed_slots[(s as usize) & (SLOTS - 1)];
+        let packed = tier1_bytes[s as usize];
         b_gen += cb_gen[usize::from(packed & 0x0F)];
         b_bulk += cb_bulk[usize::from(packed >> 4)];
     }
     b_gen *= inter_scale_gen;
     b_bulk *= inter_scale_bulk;
 
-    // Top-8 Cross-Paragraph Witness Qualification Pairs (`[WITNESS_START..SLOTS)`).
+    // Top-8 Cross-Paragraph Witness Qualification Pairs (`[WITNESS_START..TIER1_SLOTS)`).
     let mut witnesses = [0u32; TOP_WITNESSES];
     let w_count = select_top_witnesses_with(
         &slots[..unigram_end],
         |s| {
-            let packed = packed_slots[(s as usize) & (SLOTS - 1)];
+            let packed = tier1_bytes[s as usize];
             cb_gen[usize::from(packed & 0x0F)].abs()
         },
         &mut witnesses,
@@ -552,16 +718,53 @@ pub fn spam_scores_full_from_bytes(
         let pairs = witness_slots(&witnesses[..w_count], &mut storage);
         let w_factor = witness_length_factor(pairs.len());
         for &ws in pairs {
-            let packed = packed_slots[ws as usize];
-            w_gen += cb_gen[usize::from(packed & 0x0f)];
+            let packed = tier1_bytes[ws as usize];
+            w_gen += cb_gen[usize::from(packed & 0x0F)];
             w_bulk += cb_bulk[usize::from(packed >> 4)];
         }
         w_gen *= inter_scale_gen * w_factor;
         w_bulk *= inter_scale_bulk * w_factor;
     }
 
-    let doc_u_gen = u_gen * factor;
-    let doc_u_bulk = u_bulk * factor;
+    // Tier-2A (`[tier2_start..skip_start)`): Stage-A 2-bit orthogonal second-hash (`h2`)
+    // collision-cancellation unigrams (scaled by `TIER2_H2_SCALE = 0.75`).
+    let mut t2_lex_gen = 0.0f32;
+    let mut t2_lex_bulk = 0.0f32;
+    for &s in &slots[tier2_start..skip_start] {
+        let t2 = (s as usize) - TIER2_START;
+        let byte = tier2_bytes[t2 >> 1];
+        let nib = if (t2 & 1) == 0 {
+            byte & 0x0F
+        } else {
+            byte >> 4
+        };
+        t2_lex_gen += cb2_gen[usize::from(nib & 0x03)];
+        t2_lex_bulk += cb2_bulk[usize::from((nib >> 2) & 0x03)];
+    }
+
+    // Tier-2B (`[skip_start..)`): Stage-B 2-bit 1-skip syntactic bigrams (full `cb2` scale).
+    let mut t2_skip_gen = 0.0f32;
+    let mut t2_skip_bulk = 0.0f32;
+    for &s in &slots[skip_start..] {
+        let t2 = (s as usize) - TIER2_START;
+        if t2 < TIER2_SLOTS {
+            let byte = tier2_bytes[t2 >> 1];
+            let nib = if (t2 & 1) == 0 {
+                byte & 0x0F
+            } else {
+                byte >> 4
+            };
+            t2_skip_gen += cb2_gen[usize::from(nib & 0x03)];
+            t2_skip_bulk += cb2_bulk[usize::from((nib >> 2) & 0x03)];
+        }
+    }
+    b_gen += t2_skip_gen;
+    b_bulk += t2_skip_bulk;
+
+    let doc_u_gen = (u_gen + t2_lex_gen * TIER2_H2_SCALE) * factor;
+    let doc_u_bulk = (u_bulk + t2_lex_bulk * TIER2_H2_SCALE) * factor;
+    let pure_u_gen = doc_u_gen;
+    let pure_u_bulk = doc_u_bulk;
 
     let (lead_gen, lead_b) =
         if (lead_general > 0.0 || lead_bulk > 0.0) && body_unigram_seq.len() > LEAD_WORDS {
@@ -573,19 +776,20 @@ pub fn spam_scores_full_from_bytes(
                 if !seen[..seen_len].contains(&s) {
                     seen[seen_len] = s;
                     seen_len += 1;
-                    let packed = packed_slots[(s as usize) & (SLOTS - 1)];
+                    let idx = (s as usize) % TIER1_BYTES;
+                    let packed = tier1_bytes[idx];
                     sum_g += cb_gen[usize::from(packed & 0x0F)];
                     sum_b += cb_bulk[usize::from(packed >> 4)];
                 }
             }
             let inv = 1.0 / (seen_len.max(10) as f32).sqrt();
             let lg = if lead_general > 0.0 {
-                lead_general * (sum_g * inv - doc_u_gen.max(2.4)).max(0.0)
+                lead_general * (sum_g * inv - pure_u_gen.max(2.4)).max(0.0)
             } else {
                 0.0
             };
             let lb = if lead_bulk > 0.0 {
-                lead_bulk * (sum_b * inv - doc_u_bulk.max(2.4)).max(0.0)
+                lead_bulk * (sum_b * inv - pure_u_bulk.max(2.4)).max(0.0)
             } else {
                 0.0
             };
@@ -611,7 +815,8 @@ pub fn spam_scores_full_from_bytes(
                     if !seen[..seen_len].contains(&s) {
                         seen[seen_len] = s;
                         seen_len += 1;
-                        let packed = packed_slots[(s as usize) & (SLOTS - 1)];
+                        let idx = (s as usize) % TIER1_BYTES;
+                        let packed = tier1_bytes[idx];
                         sum_g += cb_gen[usize::from(packed & 0x0F)];
                         sum_b += cb_bulk[usize::from(packed >> 4)];
                     }
@@ -628,12 +833,12 @@ pub fn spam_scores_full_from_bytes(
                 start += 4;
             }
             let bg = if win_general > 0.0 {
-                win_general * (max_g * inv_win - doc_u_gen.max(3.6)).max(0.0)
+                win_general * (max_g * inv_win - pure_u_gen.max(3.6)).max(0.0)
             } else {
                 0.0
             };
             let bb = if win_bulk > 0.0 {
-                win_bulk * (max_b * inv_win - doc_u_bulk.max(3.6)).max(0.0)
+                win_bulk * (max_b * inv_win - pure_u_bulk.max(3.6)).max(0.0)
             } else {
                 0.0
             };
@@ -751,5 +956,12 @@ mod tests {
         assert_eq!(actual.len(), 3);
         assert!(actual.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(witness_slots(&[], &mut slots).len(), 0);
+    }
+
+    #[test]
+    fn heterogeneous_tier_partitions_fill_exact_payload() {
+        assert_eq!(TIER1_BYTES + TIER2_BYTES, PAYLOAD_BYTES);
+        assert_eq!(TABLE_HEADER + PAYLOAD_BYTES, 262_560);
+        assert_eq!(SLOTS, 294_912);
     }
 }

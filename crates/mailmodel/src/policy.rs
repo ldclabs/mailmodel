@@ -24,7 +24,7 @@ use crate::types::{
     VERDICT_VERSION,
 };
 
-/// Bit indices of the 32 document-level dense calibration features in `DMG5`.
+/// Bit indices of the 32 document-level dense calibration features in `DMG6`.
 pub const DENSE_ABUSE_GTLD: u32 = 1 << 0;
 pub const DENSE_PROMO_GTLD: u32 = 1 << 1;
 pub const DENSE_LINK_ABUSE_OR_PROMO_GTLD: u32 = 1 << 2;
@@ -172,7 +172,7 @@ fn extract(
     }
 }
 
-/// Build the 32-bit document-level dense structural mask for `DMG5`.
+/// Build the 32-bit document-level dense structural mask for `DMG6`.
 fn compute_dense_mask(
     msg: &GuardMessage<'_>,
     sender: &ParsedSender,
@@ -742,7 +742,7 @@ fn evaluate_spam_track(
 
     let bps = online_score.map_or(0, |s| s.bps);
 
-    // 7. Edge blocklist hits, evasion signals, and the `DMG5` statistical model (unless overridden by owner votes).
+    // 7. Edge blocklist hits, evasion signals, and the `DMG6` statistical model (unless overridden by owner votes).
     let blocklisted = (msg.auth.mx_dnsbl_hits >= 2 || msg.auth.mx_uri_dnsbl_hits >= 1)
         .then(|| GuardReason::new(GuardReasonCode::MxBlocklistHit, [] as [&str; 0]));
     let evasion = blocklisted.or_else(|| {
