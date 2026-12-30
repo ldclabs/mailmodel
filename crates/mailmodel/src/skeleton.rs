@@ -73,11 +73,14 @@ const COMPANY_WORDS: &[&str] = &[
     "delivery",
     "department",
     "developer",
+    "fraud",
     "from",
     "gift",
+    "important",
     "info",
     "konto",
     "kundenservice",
+    "locked",
     "member",
     "membership",
     "music",
@@ -95,6 +98,7 @@ const COMPANY_WORDS: &[&str] = &[
     "returns",
     "reward",
     "rewards",
+    "securite",
     "seguridad",
     "seller",
     "servicio",
@@ -103,14 +107,20 @@ const COMPANY_WORDS: &[&str] = &[
     "sicherheit",
     "store",
     "subscription",
+    "suspended",
     "sécurité",
+    "urgent",
+    "warning",
     "your",
 ];
 
 /// True if the everyday word at `start` belongs to another name. It does behind other ordinary words
 /// (`Fiona Apple`, `Big Apple Circus`). In front (`Amazon Watch`, `Apple Chen`) the domain has to bear the
-/// whole name as well (`amazonwatch.org`), and not one that costs next to nothing.
+/// whole name as well (`amazonwatch.org`). Throwaway domains never qualify as namesakes.
 fn is_namesake(words: &[String], start: usize, registrable: &str) -> bool {
+    if is_throwaway_site(registrable) {
+        return false;
+    }
     let mut others = words
         .iter()
         .enumerate()
@@ -129,9 +139,7 @@ fn is_namesake(words: &[String], start: usize, registrable: &str) -> bool {
     {
         return false;
     }
-    start > 0
-        || (!is_throwaway_site(registrable)
-            && primary_domain_label(registrable).replace('-', "") == words.concat())
+    start > 0 || primary_domain_label(registrable).replace('-', "") == words.concat()
 }
 
 /// True for a domain that anyone gets for nothing or next to nothing: a page on a free host, or a name under
@@ -160,7 +168,7 @@ pub(crate) fn brand_before_domain(host: &str, registrable: &str) -> Option<&'sta
     let shown = (0..labels.len())
         .flat_map(|start| [start + 2, start + 3].map(|end| labels.get(start..end)))
         .flatten()
-        .filter(|domain| domain[0].len() >= 3)
+        .filter(|domain| domain[0].len() >= 2)
         .map(|domain| domain.join("."))
         .find(|domain| is_brand_domain(domain))?;
     PROTECTED_BRANDS
@@ -722,10 +730,15 @@ impl DomainLook {
             .find(|(_, name)| self.imitates(name))
             .map(|(brand, _)| *brand)
             .or_else(|| {
+                // Org-bound documentation hosts (`google.github.io`, `apple.github.io`, etc.)
+                // belong to the matching GitHub/GitLab organizations rather than random squatters;
+                // bait variants (`metamask-sync.github.io`) and login lures are still caught elsewhere.
+                let org_pages =
+                    self.domain.ends_with(".github.io") || self.domain.ends_with(".gitlab.io");
                 PROTECTED_BRANDS
                     .iter()
                     .find(|brand| brand.tokens.contains(&self.name()))
-                    .filter(|_| is_throwaway_site(&self.domain))
+                    .filter(|_| !org_pages && is_throwaway_site(&self.domain))
                     .map(|brand| brand.label)
             })
     }

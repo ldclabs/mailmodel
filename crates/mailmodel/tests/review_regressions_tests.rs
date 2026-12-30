@@ -523,3 +523,117 @@ fn one_off_aliases_do_not_push_out_established_ones() {
     assert!(other.is_unexpected_alias_domain(&salt, &alias("late", 1), "evil.example"));
     other.validate().unwrap();
 }
+
+#[test]
+fn split_milter_versions_multiple_trusted_authserv_ids_and_blank_entries_stay_safe() {
+    let parse_auth = |raw: &str, ids: &[&str]| {
+        let opts = EmlOptions {
+            trusted_authserv_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            ..EmlOptions::default()
+        };
+        parse_eml_with_context(raw.as_bytes(), AssumedAuth::None, &opts.trust_context())
+            .message
+            .auth
+            .unwrap()
+    };
+
+    // Split milters where one writes an RFC 8601 version number and the other omits it must merge.
+    let versioned_split = concat!(
+        "Authentication-Results: mx.victim.example 1; dkim=pass header.d=partner.example\r\n",
+        "Authentication-Results: mx.victim.example; dmarc=fail header.from=partner.example\r\n",
+        "From: Billing <billing@partner.example>\r\n\r\nPlease verify your password.\r\n",
+    );
+    for ids in [&[][..], &["mx.victim.example"][..]] {
+        let auth = parse_auth(versioned_split, ids);
+        assert_eq!(auth.dmarc_pass, Some(false), "{ids:?}");
+        assert!(!auth.proves_author(), "{ids:?}");
+    }
+
+    // Multiple trusted authserv-ids must all be merged rather than stopping after the first server.
+    let multi_trusted = concat!(
+        "Authentication-Results: dkim.victim.example; dkim=pass header.d=partner.example\r\n",
+        "Authentication-Results: mx.attacker.example; dmarc=pass header.from=partner.example\r\n",
+        "Authentication-Results: dmarc.victim.example; dmarc=fail header.from=partner.example\r\n",
+        "From: Billing <billing@partner.example>\r\n\r\nPlease verify your password.\r\n",
+    );
+    let auth = parse_auth(
+        multi_trusted,
+        &["dkim.victim.example", "dmarc.victim.example"],
+    );
+    assert_eq!(auth.dmarc_pass, Some(false));
+    assert!(!auth.proves_author());
+
+    // Passing a blank entry in `trusted_authserv_ids` must fail closed rather than open.
+    let forged = concat!(
+        "Authentication-Results: mx.attacker.example; dmarc=pass header.from=partner.example\r\n",
+        "From: Billing <billing@partner.example>\r\n\r\nHello\r\n",
+    );
+    assert!(!parse_auth(forged, &[""]).proves_author());
+    assert!(!parse_auth(forged, &["   "]).proves_author());
+}
+
+#[test]
+fn official_org_github_pages_are_not_flagged_while_throwaway_and_two_char_brands_are() {
+    let link_resembles = |url: &str| {
+        let verdict = judge(&GuardMessage {
+            from: "Newsletter <news@devweekly.org>",
+            text: url,
+            auth: proven(),
+            ..GuardMessage::default()
+        });
+        has(&verdict, GuardReasonCode::LinkResemblesTarget)
+    };
+    for legit in [
+        "https://google.github.io/styleguide/cppguide.html",
+        "https://apple.github.io/swift-docc/",
+        "https://microsoft.github.io/TypeScript/",
+        "https://aws.github.io/aws-sdk-go/",
+        "https://stripe.github.io/stripe-js/",
+        "https://openai.github.io/evals/",
+        "https://gitlab.gitlab.io/docs/",
+    ] {
+        assert!(!link_resembles(legit), "{legit}");
+    }
+    for phish in [
+        "https://metamask-sync.github.io/unlock",
+        "https://paypal.pages.dev/verify",
+        "https://mail.qq.com.account-check.top/login",
+    ] {
+        assert!(link_resembles(phish), "{phish}");
+    }
+    assert!(has(
+        &verified("Security <a@mail.qq.com.account-check.top>"),
+        GuardReasonCode::BrandImpersonation
+    ));
+}
+
+#[test]
+fn author_pass_false_overrides_builtin_dmarc_trust_and_namesake_never_exempts_throwaways() {
+    // `author_pass: Some(false)` overrides `dmarc_pass: Some(true)` everywhere, including built-in senders.
+    let spoofed_builtin = score(&MessageInput {
+        from: "GitHub <noreply@github.com>".into(),
+        subject: "200 free spins waiting".into(),
+        text: "Deposit $10 and get a 500% casino bonus plus 200 free spins!".into(),
+        auth: Some(TransportAuth {
+            dmarc_pass: Some(true),
+            author_pass: Some(false),
+            ..TransportAuth::default()
+        }),
+        ..MessageInput::default()
+    });
+    assert!(!spoofed_builtin.spam.protected_known_or_transactional);
+    assert!(spoofed_builtin.spam.flagged);
+
+    // Everyday-word brands cannot bypass impersonation via lure prefixes or throwaway domains.
+    for from in [
+        "Urgent Apple <help@evil-phish.top>",
+        "Important Amazon <notice@phish.shop>",
+        "Securite Apple <help@evil.org>",
+        "Fiona Apple <help@evil-phish.top>",
+    ] {
+        assert!(
+            has(&verified(from), GuardReasonCode::BrandImpersonation),
+            "{from}"
+        );
+    }
+}

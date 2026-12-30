@@ -619,14 +619,21 @@ fn receiving_auth_clauses(headers: &RawHeaders<'_>, trust: &TrustContext) -> Opt
         let cleaned = strip_header_comments(&value.to_ascii_lowercase());
         let mut parts = split_unquoted_semicolons(&cleaned);
         let server = parts.next().unwrap_or_default();
-        // An optional version number may follow the name.
-        let name = server.split_whitespace().next().unwrap_or_default();
-        if !trust.believes_authserv(name.trim_matches('"')) {
+        // An optional RFC 8601 version number may follow the server name.
+        let name = server
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches('"');
+        if !trust.believes_authserv(name) {
             continue;
         }
         match &authserv {
-            None => authserv = Some(server.to_owned()),
-            Some(expected) if !expected.is_empty() && expected == server => {}
+            None => authserv = Some(name.to_owned()),
+            // When trusted servers are explicitly named, accept all consecutive trusted headers
+            // (e.g. split DKIM and DMARC milters under distinct trusted authserv-ids).
+            Some(_) if trust.restricts_authserv() => {}
+            Some(expected) if !expected.is_empty() && expected == name => {}
             Some(_) => break,
         }
         clauses.extend(parts.filter(|s| !s.is_empty()).map(str::to_owned));
@@ -725,26 +732,44 @@ fn join_bodies<'a>(parts: impl Iterator<Item = Cow<'a, str>>) -> Option<Cow<'a, 
     })
 }
 
-/// Lowercase `Content-ID`s that `html` refers to, collected in one pass however many images there are.
+/// Lowercase `Content-ID`s that `html` refers to, collected in one zero-copy scan however many images there are.
 fn cid_references(html: &str) -> HashSet<String> {
-    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
     let mut out = HashSet::new();
-    let mut rest = lower.as_str();
-    while let Some(at) = rest.find("cid:") {
-        rest = &rest[at + 4..];
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let Some(rel) = bytes[i..bytes.len() - 3]
+            .iter()
+            .position(|&b| b == b'c' || b == b'C')
+        else {
+            break;
+        };
+        let at = i + rel;
+        if !bytes[at..at + 4].eq_ignore_ascii_case(b"cid:") {
+            i = at + 1;
+            continue;
+        }
+        let start = at + 4;
+        let rest = &html[start..];
         let end = rest
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .unwrap_or(rest.len());
-        let (reference, tail) = rest.split_at(end);
-        rest = tail;
+        let reference = rest[..end].to_ascii_lowercase();
         // In CSS the reference ends at a parenthesis or an encoded quote: `url(&quot;cid:a&quot;)`.
-        let in_css = reference.split([')', '&']).next().unwrap_or(reference);
+        let in_css = reference
+            .split([')', '&'])
+            .next()
+            .unwrap_or(reference.as_str())
+            .to_owned();
         for id in [reference, in_css] {
-            out.insert(id.to_owned());
-            if id.contains('%') {
-                out.insert(percent_decode(id).to_ascii_lowercase());
+            if !id.is_empty() {
+                if id.contains('%') {
+                    out.insert(percent_decode(&id).to_ascii_lowercase());
+                }
+                out.insert(id);
             }
         }
+        i = start + end;
     }
     out
 }

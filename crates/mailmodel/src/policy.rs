@@ -656,8 +656,9 @@ fn evaluate_spam_track(
         };
     }
 
-    // 3. Built-in high-assurance senders require STRICT `dmarc_pass == Some(true)`.
+    // 3. Built-in high-assurance senders require STRICT `dmarc_pass == Some(true)` (and no `author_pass == Some(false)` override).
     let builtin_dmarc_trusted = msg.auth.dmarc_pass == Some(true)
+        && msg.auth.proves_author()
         && !sender.address.is_empty()
         && is_builtin_dmarc_trusted(&sender.address);
 

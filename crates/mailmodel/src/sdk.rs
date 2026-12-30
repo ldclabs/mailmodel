@@ -305,6 +305,7 @@ pub struct TrustContext {
     lookalike_index: OnceLock<LookalikeIndex>,
     people: HashMap<String, Vec<String>>,
     authserv_ids: HashSet<String>,
+    restrict_authserv: bool,
 }
 
 impl Clone for TrustContext {
@@ -319,6 +320,7 @@ impl Clone for TrustContext {
             lookalike_index: OnceLock::new(),
             people: self.people.clone(),
             authserv_ids: self.authserv_ids.clone(),
+            restrict_authserv: self.restrict_authserv,
         }
     }
 }
@@ -341,6 +343,7 @@ impl TrustContext {
             lookalike_index: OnceLock::new(),
             people: HashMap::new(),
             authserv_ids: HashSet::new(),
+            restrict_authserv: false,
         };
         for entry in trusted {
             ctx.add_trusted_sender(entry);
@@ -394,17 +397,28 @@ impl TrustContext {
     }
 
     /// Name a receiving server whose `Authentication-Results` headers may be believed (`"mx.example.com"`).
-    /// Once one is named, `.eml` parsing ignores those headers under any other name as forged.
+    /// Once called (even with a blank entry, failing closed), `.eml` parsing ignores headers under any
+    /// other server name as forged.
     pub fn add_trusted_authserv_id(&mut self, id: &str) {
-        let id = id.trim().to_ascii_lowercase();
+        self.restrict_authserv = true;
+        let id = id.trim().trim_matches('"').to_ascii_lowercase();
         if !id.is_empty() {
             self.authserv_ids.insert(id);
         }
     }
 
     #[cfg(feature = "eml")]
+    pub(crate) fn restricts_authserv(&self) -> bool {
+        self.restrict_authserv
+    }
+
+    #[cfg(feature = "eml")]
     pub(crate) fn believes_authserv(&self, lowercase_id: &str) -> bool {
-        self.authserv_ids.is_empty() || self.authserv_ids.contains(lowercase_id)
+        if !self.restrict_authserv {
+            true
+        } else {
+            !lowercase_id.is_empty() && self.authserv_ids.contains(lowercase_id)
+        }
     }
 
     /// Add a previous correspondent (`"Bob Lin <bob@acme.example>"` or `"bob@acme.example"`).
