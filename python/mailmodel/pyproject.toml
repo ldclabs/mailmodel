@@ -1,5 +1,5 @@
 [project]
-name = "mail-model"
+name = "mailmodel-sdk"
 version = "0.2.0"
 description = "Compact statistical and heuristic email spam, phishing, BEC lookalike, and HTML sanitization model"
 readme = "README.md"

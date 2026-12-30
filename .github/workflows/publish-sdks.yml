@@ -1,9 +1,9 @@
 # npm, crates.io, and PyPI support OIDC Trusted Publishing (no stored tokens;
 # PyPI also falls back to PYPI_API_TOKEN if configured). Configure the trusted
 # publisher for each registry to point at this repo + workflow file:
-# - npm:       https://www.npmjs.com/package/mailmodel/access
+# - npm:       https://www.npmjs.com/package/mailmodel/access  (enable "Allow npm publish")
 # - crates.io: https://crates.io/crates/mail_model/settings
-# - PyPI:      https://pypi.org/manage/account/publishing/
+# - PyPI:      https://pypi.org/manage/account/publishing/  (project: mailmodel-sdk)
 name: Publish SDKs
 
 on:
