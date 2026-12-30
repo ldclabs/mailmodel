@@ -1,4 +1,4 @@
-# mailmodel Python SDK
+# mail-model (`mailmodel`) Python SDK
 
 Zero-dependency Python SDK for **`mailmodel`** — a compact statistical (`DMG3`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, and CRDT online learning engine written in Rust.
 
@@ -9,7 +9,7 @@ Zero-dependency Python SDK for **`mailmodel`** — a compact statistical (`DMG3`
 ## Installation
 
 ```bash
-pip install mailmodel
+pip install mail-model
 ```
 
 To build and install from a local git checkout (requires a Rust 1.88+ toolchain):

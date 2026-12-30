@@ -58,7 +58,7 @@ const clean = sanitizeHtml(rawHtmlString, /* allowRemoteImages */ false);
 ### Python (Python 3.10+, zero runtime dependencies, automatic GIL release)
 
 ```bash
-pip install mailmodel
+pip install mail-model
 ```
 
 ```python

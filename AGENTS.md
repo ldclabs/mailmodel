@@ -14,7 +14,7 @@
 - `crates/mailmodel-ffi`: Universal C-ABI / `wasm32-unknown-unknown` `cdylib` powering both TypeScript (`WebAssembly.instantiate`) and Python (`ctypes`, automatic GIL release).
 - `crates/mailmodel-cli`: `mailmodel` CLI (`score`, `eval`, `train`).
 - `packages/mailmodel`: Zero-dependency ESM TypeScript/JavaScript package (`mailmodel`).
-- `python/mailmodel`: Zero-dependency Python 3.10+ package (`mailmodel`).
+- `python/mailmodel`: Zero-dependency Python 3.10+ package (`mail-model`, imported as `mailmodel`).
 - `tests/fixtures`: 76 public `.eml` conformance fixtures (`ham`, `spam`, `phish`, `sent`) and `verdicts.jsonl` verified identically across Rust, TypeScript, and Python.
 
 ## Core Principles

@@ -50,7 +50,7 @@ const clean = sanitizeHtml(rawHtmlString, false);
 ### Python（Python 3.10+，零运行时依赖，`ctypes` 自动释放 GIL）
 
 ```bash
-pip install mailmodel
+pip install mail-model
 ```
 
 ```python
