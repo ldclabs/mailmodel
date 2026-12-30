@@ -10,8 +10,8 @@ use crate::links::{
     percent_decode, registrable_domain,
 };
 use crate::skeleton::{
-    DomainLook, PROTECTED_BRANDS, detect_brand_impersonation, is_brand_domain, is_invisible_char,
-    passes_for_latin, primary_domain_label,
+    DomainLook, PROTECTED_BRANDS, brand_before_domain, detect_brand_impersonation, is_brand_domain,
+    is_invisible_char, passes_for_latin, primary_domain_label,
 };
 use crate::text::{TextFacts, extract_urls, is_cjk_char, is_url_delimiter};
 use crate::types::{
@@ -22,10 +22,73 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 const EXECUTABLE_OR_MACRO_EXTS: &[&str] = &[
-    "apk", "app", "bat", "cab", "cmd", "com", "cpl", "dll", "dmg", "docm", "dotm", "exe", "hta",
-    "img", "iso", "jar", "js", "jse", "lnk", "mht", "mhtml", "msi", "msp", "one", "pif", "pkg",
-    "potm", "ppam", "ppsm", "pptm", "ps1", "reg", "scr", "sct", "sh", "vb", "vbe", "vbs", "vhd",
-    "vhdx", "wsf", "wsh", "xlam", "xlsm", "xltm",
+    "apk",
+    "app",
+    "appinstaller",
+    "application",
+    "appref-ms",
+    "appx",
+    "appxbundle",
+    "bat",
+    "cab",
+    "chm",
+    "cmd",
+    "com",
+    "cpl",
+    "dll",
+    "dmg",
+    "docm",
+    "dotm",
+    "exe",
+    "gadget",
+    "hta",
+    "img",
+    "iso",
+    "jar",
+    "jnlp",
+    "js",
+    "jse",
+    "library-ms",
+    "lnk",
+    "mht",
+    "mhtml",
+    "msc",
+    "msi",
+    "msix",
+    "msixbundle",
+    "msp",
+    "one",
+    "pif",
+    "pkg",
+    "potm",
+    "ppam",
+    "ppsm",
+    "pptm",
+    "ps1",
+    "psc1",
+    "reg",
+    "scf",
+    "scr",
+    "sct",
+    "search-ms",
+    "settingcontent-ms",
+    "sh",
+    "url",
+    "vb",
+    "vbe",
+    "vbs",
+    "vhd",
+    "vhdx",
+    "website",
+    "ws",
+    "wsc",
+    "wsf",
+    "wsh",
+    "xlam",
+    "xll",
+    "xlsb",
+    "xlsm",
+    "xltm",
 ];
 
 const DECOY_INNER_EXTS: &[&str] = &[
@@ -200,6 +263,11 @@ pub fn summarize_links(
         out.has_userinfo |= link.has_userinfo;
         if !own && !sender.registrable.is_empty() {
             out.links_outside_sender += 1;
+        }
+        if out.first_lookalike_link.is_none()
+            && let Some(brand) = brand_before_domain(&link.host, &link.registrable)
+        {
+            out.first_lookalike_link = Some((link.registrable.clone(), brand.to_owned()));
         }
         // Comparing names is the slow part, and most links of a message share a few domains.
         if domains.insert(link.registrable.clone()) {
@@ -648,7 +716,7 @@ pub fn evaluate_phishing_rules(
             || (is_brand_domain(&sender.registrable) && !is_exact_freemail_domain(&sender.domain)));
     let has_lure = text.credential_hits > 0 || text.urgency_hits > 0;
     if !known_sender && !provider {
-        let in_name = names_domain(&sender.display_name, &own_domain);
+        let in_name = names_domain(sender, &own_domain);
         let in_text = text.about_own_mailbox
             && (!links.unique_domains.is_empty()
                 || !msg.attachments.is_empty()
@@ -903,7 +971,6 @@ fn check_attachments(
             None
         };
 
-        let is_exec = EXECUTABLE_OR_MACRO_EXTS.binary_search(&ext).is_ok();
         let base_mime = att
             .content_type
             .split(';')
@@ -911,6 +978,9 @@ fn check_attachments(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        // A forwarded message goes by its subject (`Welcome to example.com`). It opens as mail.
+        let is_exec =
+            base_mime != "message/rfc822" && EXECUTABLE_OR_MACRO_EXTS.binary_search(&ext).is_ok();
         let is_html_ext = HTML_ATTACHMENT_EXTS.binary_search(&ext).is_ok()
             || matches!(
                 base_mime.as_str(),

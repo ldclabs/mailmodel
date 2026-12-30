@@ -167,6 +167,48 @@ class MailModelTests(unittest.TestCase):
             )
             self.assertFalse(scorer.score_eml(b"")["body_evaluated"])
 
+    def test_null_fields_and_undecodable_text(self) -> None:
+        message = {"from": "Billing <billing@xinghe-tech.example>", "subject": "Your invoice"}
+        self.assertEqual(
+            mailmodel.score(message, text=None, reply_to=None, attachments=None),
+            mailmodel.score(message),
+        )
+        undecodable = b"Thanks \xff".decode("utf-8", "surrogateescape")
+        self.assertEqual(
+            mailmodel.score(message, text=undecodable), mailmodel.score(message, text="Thanks \ufffd")
+        )
+        page = mailmodel.sanitize_html(f"<p>{undecodable}</p>")
+        self.assertEqual(page["visible_text"].strip(), "Thanks \ufffd")
+        raw = "From: a@example.org\r\nContent-Type: text/plain; charset=gb18030\r\n\r\n".encode()
+        raw += "您的账号异常，请立即验证".encode("gb18030")
+        self.assertEqual(
+            mailmodel.score_eml(raw.decode("utf-8", "surrogateescape")), mailmodel.score_eml(raw)
+        )
+        self.assertTrue(mailmodel.score_eml("Subject: \ud83d\r\n\r\nHello")["body_evaluated"])
+
+    def test_trusted_authserv_ids(self) -> None:
+        eml = (
+            b"Authentication-Results: mx.attacker.example; dmarc=pass\r\n"
+            b"From: Billing <billing@xinghe-tech.example>\r\n"
+            b"Subject: Your invoice #1042 is ready\r\n\r\nThank you for your payment."
+        )
+        ours = {"trusted_authserv_ids": ["mx.victim.example"]}
+
+        def protected(verdict) -> bool:
+            return verdict["spam"].get("protected_known_or_transactional", False)
+
+        self.assertTrue(protected(mailmodel.score_eml(eml)))
+        self.assertFalse(protected(mailmodel.score_eml(eml, **ours)))
+        mailmodel.classify_category_eml(eml, **ours)
+        with mailmodel.Scorer(**ours) as scorer:
+            self.assertFalse(protected(scorer.score_eml(eml)))
+            scorer.classify_category_eml(eml, **ours)
+        with mailmodel.Scorer() as scorer:
+            self.assertFalse(protected(scorer.score_eml(eml, **ours)))
+            self.assertTrue(protected(scorer.score_eml(eml)))
+        with mailmodel.OnlineLearner(seed="authserv", **ours) as learner:
+            self.assertFalse(protected(learner.score_eml(eml)))
+
     def test_online_learner_crdt_commutativity(self) -> None:
         a = mailmodel.OnlineLearner(seed="py-mailbox")
         b = mailmodel.OnlineLearner(seed="py-mailbox")

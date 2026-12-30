@@ -146,11 +146,17 @@ pub(crate) fn borrowed_name(
 }
 
 /// True if a display name shows `domain`, alone or in an address (`corp.org IT Support`).
-pub(crate) fn names_domain(display_name: &str, domain: &str) -> bool {
+///
+/// At a public mail service that counts for nothing if it is the sender's own address there
+/// (`"bob@gmail.com" <bob@gmail.com>`): both are among its many users.
+pub(crate) fn names_domain(sender: &ParsedSender, domain: &str) -> bool {
+    let public = is_freemail_domain(domain);
     domain.contains('.')
-        && display_name
+        && sender
+            .display_name
             .split(|c: char| is_url_delimiter(c) || is_cjk_char(c) || matches!(c, ',' | ';' | ':'))
             .map(|word| word.trim_matches(['.', '@', '-']))
+            .filter(|word| !(public && word.eq_ignore_ascii_case(&sender.address)))
             .map(|word| word.rsplit_once('@').map_or(word, |(_, domain)| domain))
             .any(|word| word.contains('.') && registrable_domain(word) == domain)
 }

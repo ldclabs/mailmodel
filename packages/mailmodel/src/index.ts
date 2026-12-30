@@ -36,7 +36,7 @@ interface WasmExports {
 }
 
 export const VERDICT_VERSION = 1;
-export const ENGINE_REV = 7;
+export const ENGINE_REV = 8;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -153,6 +153,21 @@ function readFfiJson<T>(wasm: WasmExports, buf: number): T {
   }
 }
 
+/**
+ * Encode a request. A string cut in the middle of an emoji ends in half a surrogate pair, which JSON can
+ * write but UTF-8 cannot hold, so it becomes U+FFFD as it does in `TextEncoder`.
+ */
+function encodeJson(value: unknown, replacer?: (key: string, value: unknown) => unknown): Uint8Array {
+  const json = JSON.stringify(value, replacer);
+  return encoder.encode(
+    json.includes("\\ud")
+      ? json.replace(/\\(?:ud[89a-f][0-9a-f]{2}|[^])/g, (escape) =>
+          escape.length === 6 ? "\ufffd" : escape
+        )
+      : json
+  );
+}
+
 function toBytes(raw: Uint8Array | ArrayBuffer | string): Uint8Array {
   if (typeof raw === "string") return encoder.encode(raw);
   if (raw instanceof Uint8Array) return raw;
@@ -180,7 +195,7 @@ export function hasPhishingWarning(verdict: GuardVerdict): boolean {
 /** Score a structured email object statelessly. */
 export function score(input: MessageInput): GuardVerdict {
   const wasm = ensureExports();
-  const payload = encoder.encode(JSON.stringify(input));
+  const payload = encodeJson(input);
   return withBytes(wasm, payload, (ptr, len) =>
     readFfiJson<GuardVerdict>(wasm, wasm.mailmodel_score_json(ptr, len))
   );
@@ -189,7 +204,7 @@ export function score(input: MessageInput): GuardVerdict {
 /** Classify a structured email into one of the 6 Gmail-style inbox categories. */
 export function classifyCategory(input: MessageInput): CategoryAssessment {
   const wasm = ensureExports();
-  return withBytes(wasm, encoder.encode(JSON.stringify(input)), (ptr, len) =>
+  return withBytes(wasm, encodeJson(input), (ptr, len) =>
     readFfiJson<CategoryAssessment>(wasm, wasm.mailmodel_classify(ptr, len, 0, 0, 0))
   );
 }
@@ -202,7 +217,7 @@ export function scoreEml(
   const wasm = ensureExports();
   const emlBytes = toBytes(rawEml);
   const optBytes = options
-    ? encoder.encode(JSON.stringify(options))
+    ? encodeJson(options)
     : new Uint8Array(0);
   return withBytes(wasm, emlBytes, (ePtr, eLen) =>
     withBytes(wasm, optBytes, (oPtr, oLen) =>
@@ -220,7 +235,7 @@ export function classifyCategoryEml(
   options?: EmlOptions
 ): CategoryAssessment {
   const wasm = ensureExports();
-  return withBytes(wasm, encoder.encode(JSON.stringify(options ?? {})), (ptr, len) =>
+  return withBytes(wasm, encodeJson(options ?? {}), (ptr, len) =>
     withBytes(wasm, toBytes(rawEml), (ep, el) =>
       readFfiJson<CategoryAssessment>(wasm, wasm.mailmodel_classify(ptr, len, ep, el, 1))
     )
@@ -233,16 +248,15 @@ export function sanitizeHtml(
   allowRemoteImages = false
 ): SanitizedHtml {
   const wasm = ensureExports();
-  const payload = encoder.encode(
-    JSON.stringify({ html, allow_remote_images: allowRemoteImages })
-  );
+  const payload = encodeJson({ html, allow_remote_images: allowRemoteImages });
   return withBytes(wasm, payload, (ptr, len) =>
     readFfiJson<SanitizedHtml>(wasm, wasm.mailmodel_sanitize_html(ptr, len))
   );
 }
 
 type Contacts = Pick<EmlOptions,
-  "knownCorrespondents" | "known_correspondents" | "trustedSenders" | "trusted_senders"
+  "knownCorrespondents" | "known_correspondents" | "trustedSenders" | "trusted_senders" |
+  "trustedAuthservIds" | "trusted_authserv_ids"
 >;
 interface LearnerOptions extends Contacts {
   seed?: string;
@@ -291,7 +305,7 @@ export class Scorer {
   }
 
   protected call<T>(input: object, raw: Uint8Array = new Uint8Array(0), snapshot = false): T {
-    const req = encoder.encode(JSON.stringify(input, snapshot ? snapshotJson : undefined));
+    const req = encodeJson(input, snapshot ? snapshotJson : undefined);
     const wasm = this.wasm;
     if (!this.handle) throw new Error("mailmodel session is closed");
     return withBytes(wasm, req, (ptr, len) =>

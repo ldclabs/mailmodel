@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import pathlib
+import re
 import sys
 import threading
 import weakref
@@ -29,7 +30,7 @@ __all__ = [
 ]
 
 VERDICT_VERSION = 1
-ENGINE_REV = 7
+ENGINE_REV = 8
 
 MailCategory = Literal[
     "primary",
@@ -210,11 +211,39 @@ def _read_buf(lib: ctypes.CDLL, buf: int | None) -> Any:
         lib.mailmodel_buf_free(buf)
 
 
+def _utf8(text: str) -> bytes:
+    """Encode `text`. Lone surrogates, left by `surrogateescape` decoding, become U+FFFD."""
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return re.sub("[\ud800-\udfff]", "\ufffd", text).encode("utf-8")
+
+
+def _json(value: Any) -> bytes:
+    return _utf8(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _eml_options(
+    default_auth: str, trusted_senders: Sequence[str], known_correspondents: Sequence[str],
+    trusted_authserv_ids: Sequence[str],
+) -> dict[str, Any]:
+    return {
+        "default_auth": default_auth,
+        "trusted_senders": list(trusted_senders),
+        "known_correspondents": list(known_correspondents),
+        "trusted_authserv_ids": list(trusted_authserv_ids),
+    }
+
+
 def _to_bytes(data: bytes | bytearray | memoryview | str) -> bytes:
     if isinstance(data, bytes):
         return data
     if isinstance(data, str):
-        return data.encode("utf-8")
+        # `surrogateescape` text holds the original bytes of the message.
+        try:
+            return data.encode("utf-8", "surrogateescape")
+        except UnicodeEncodeError:
+            return _utf8(data)
     return bytes(data)
 
 
@@ -244,7 +273,7 @@ def score(message: Mapping[str, Any] | None = None, **kwargs: Any) -> GuardVerdi
     """Score a structured email dictionary (or keyword arguments) statelessly."""
     lib = _Lib.get()
     payload_dict = _merge_message_kwargs(message, kwargs)
-    raw = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+    raw = _json(payload_dict)
     return _read_buf(lib, lib.mailmodel_score_json(raw, len(raw)))
 
 
@@ -254,18 +283,19 @@ def score_eml(
     default_auth: str = "none",
     trusted_senders: Sequence[str] = (),
     known_correspondents: Sequence[str] = (),
+    trusted_authserv_ids: Sequence[str] = (),
 ) -> GuardVerdict:
-    """Score raw RFC 5322 `.eml` bytes with automatic `Authentication-Results` parsing."""
+    """Score raw RFC 5322 `.eml` bytes with automatic `Authentication-Results` parsing.
+
+    `trusted_authserv_ids` names your receiving servers (`"mx.example.com"`). Headers under any other
+    name are then ignored as forged. Without it the topmost header is believed, which is safe only
+    behind a server that always writes its own.
+    """
     lib = _Lib.get()
     eml_bytes = _to_bytes(raw_eml)
-    opts = json.dumps(
-        {
-            "default_auth": default_auth,
-            "trusted_senders": list(trusted_senders),
-            "known_correspondents": list(known_correspondents),
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
+    opts = _json(_eml_options(
+        default_auth, trusted_senders, known_correspondents, trusted_authserv_ids
+    ))
     return _read_buf(
         lib,
         lib.mailmodel_score_eml(eml_bytes, len(eml_bytes), opts, len(opts)),
@@ -278,7 +308,7 @@ def classify_category(
     """Classify a structured email into one of the 6 Gmail-style inbox categories."""
     lib = _Lib.get()
     data = _merge_message_kwargs(message, kwargs)
-    raw = json.dumps(data, ensure_ascii=False).encode()
+    raw = _json(data)
     return _read_buf(lib, lib.mailmodel_classify(raw, len(raw), None, 0, 0))
 
 
@@ -288,24 +318,21 @@ def classify_category_eml(
     default_auth: str = "none",
     trusted_senders: Sequence[str] = (),
     known_correspondents: Sequence[str] = (),
+    trusted_authserv_ids: Sequence[str] = (),
 ) -> CategoryAssessment:
     """Classify raw RFC 5322 `.eml` bytes into one of the 6 Gmail-style inbox categories."""
     lib = _Lib.get()
     raw = _to_bytes(raw_eml)
-    opts = json.dumps({
-        "default_auth": default_auth, "trusted_senders": list(trusted_senders),
-        "known_correspondents": list(known_correspondents),
-    }, ensure_ascii=False).encode()
+    opts = _json(_eml_options(
+        default_auth, trusted_senders, known_correspondents, trusted_authserv_ids
+    ))
     return _read_buf(lib, lib.mailmodel_classify(opts, len(opts), raw, len(raw), 1))
 
 
 def sanitize_html(html: str, *, allow_remote_images: bool = False) -> SanitizedHtml:
     """Sanitize email HTML in a single pass and extract visible text and structural facts."""
     lib = _Lib.get()
-    req = json.dumps(
-        {"html": html, "allow_remote_images": allow_remote_images},
-        ensure_ascii=False,
-    ).encode("utf-8")
+    req = _json({"html": html, "allow_remote_images": allow_remote_images})
     return _read_buf(lib, lib.mailmodel_sanitize_html(req, len(req)))
 
 
@@ -315,6 +342,7 @@ class Scorer:
     def __init__(
         self, *, trusted_senders: Sequence[str] = (),
         known_correspondents: Sequence[str] = (),
+        trusted_authserv_ids: Sequence[str] = (),
         _seed: str | None = None, _state: Mapping[str, Any] | None = None,
     ) -> None:
         self._lib = _Lib.get()
@@ -327,6 +355,7 @@ class Scorer:
             self._call("init", seed=_seed, state=_state, options={
                 "trusted_senders": list(trusted_senders),
                 "known_correspondents": list(known_correspondents),
+                "trusted_authserv_ids": list(trusted_authserv_ids),
             })
         except BaseException:
             self.close()
@@ -344,7 +373,7 @@ class Scorer:
             self._free()
 
     def _call(self, op: str, eml: bytes = b"", **kwargs: Any) -> Any:
-        req = json.dumps({"op": op, **kwargs}, ensure_ascii=False, separators=(",", ":")).encode()
+        req = _json({"op": op, **kwargs})
         # ctypes releases the GIL. The handle is exclusively borrowed by Rust
         # until the call returns. Other mailbox instances can run in parallel.
         with self._lock:
@@ -369,13 +398,12 @@ class Scorer:
     def score_eml(
         self, raw_eml: bytes | bytearray | memoryview | str, *,
         default_auth: str = "none", trusted_senders: Sequence[str] = (),
-        known_correspondents: Sequence[str] = (), message_id: str | None = None,
+        known_correspondents: Sequence[str] = (), trusted_authserv_ids: Sequence[str] = (),
+        message_id: str | None = None,
     ) -> GuardVerdict:
-        return self._call("eml", _to_bytes(raw_eml), message_id=message_id, options={
-            "default_auth": default_auth,
-            "trusted_senders": list(trusted_senders),
-            "known_correspondents": list(known_correspondents),
-        })
+        return self._call("eml", _to_bytes(raw_eml), message_id=message_id, options=_eml_options(
+            default_auth, trusted_senders, known_correspondents, trusted_authserv_ids
+        ))
 
     def classify_category(
         self, message: Mapping[str, Any] | None = None, **kwargs: Any
@@ -390,16 +418,15 @@ class Scorer:
         default_auth: str = "none",
         trusted_senders: Sequence[str] = (),
         known_correspondents: Sequence[str] = (),
+        trusted_authserv_ids: Sequence[str] = (),
     ) -> CategoryAssessment:
         """Classify raw RFC 5322 `.eml` bytes using this scorer's pre-indexed contacts."""
         return self._call(
             "classify_eml",
             _to_bytes(raw_eml),
-            options={
-                "default_auth": default_auth,
-                "trusted_senders": list(trusted_senders),
-                "known_correspondents": list(known_correspondents),
-            },
+            options=_eml_options(
+                default_auth, trusted_senders, known_correspondents, trusted_authserv_ids
+            ),
         )
 
 
@@ -410,10 +437,11 @@ class OnlineLearner(Scorer):
         self, *, seed: str = "mailmodel-default-seed",
         state: dict[str, Any] | None = None,
         trusted_senders: Sequence[str] = (), known_correspondents: Sequence[str] = (),
+        trusted_authserv_ids: Sequence[str] = (),
     ) -> None:
         self.seed = seed
         super().__init__(trusted_senders=trusted_senders, known_correspondents=known_correspondents,
-                         _seed=seed, _state=state)
+                         trusted_authserv_ids=trusted_authserv_ids, _seed=seed, _state=state)
 
     @property
     def state(self) -> dict[str, Any] | None:

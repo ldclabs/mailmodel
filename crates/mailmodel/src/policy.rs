@@ -794,7 +794,7 @@ fn evaluate_spam_track(
 }
 
 /// True when an external authenticated email is structurally self-consistent as a 1:1 transactional notice:
-/// - `author_pass == true` and `dmarc_pass != Some(false)`
+/// - `author_pass` or `dmarc_pass` is true and neither is false
 /// - Clean L3 edge telemetry (no DNSBL/URI-DNSBL hits, no `< 14d` NRD, no missing PTR or bare-IP/single-label HELO)
 /// - Zero deterministic phishing score and no explicit scam/extortion/off-platform-harvesting copy
 /// - Not sent from a consumer freemail domain, high-abuse disposable gTLD, or multi-keyword bait domain
@@ -805,7 +805,7 @@ pub fn is_domain_self_consistent_transactional(
     extracted: &ExtractedMessage,
     phishing: &PhishingAssessment,
 ) -> bool {
-    if msg.auth.author_pass != Some(true) || msg.auth.dmarc_pass == Some(false) {
+    if !msg.auth.passes_author_checks() {
         return false;
     }
     if msg.auth.mx_dnsbl_hits > 0

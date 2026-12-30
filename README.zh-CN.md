@@ -10,7 +10,7 @@
   - **轨道 1（`phishing` 确定性安全告警）**：锚文本域名欺骗检测（自动剥离 Proofpoint、Safe Links、AWS SES `/L0/` 等多层追踪改写）、UTS #39 视觉骨架同形字与往来联系人仿冒域（如 `acme-billing.com` 仿冒 `acme.com`）、品牌与邮箱管理员冒充、云存储静态钓鱼页、带密码提示的加密压缩包诱饵、零外链二维码 2FA 钓鱼（Quishing）、内嵌表单与高危双扩展名附件拦截。
   - **轨道 2（`spam` 统计与个性化折叠）**：`DMG5` 双头 4-bit 模型（`180,224` 词槽 + `49,152` 相邻二元词组槽 + `32,768` Top-8 跨段落见证词对槽 + `32` 维长度不变稠密结构特征 + 28 词首段显著度超额池化 + 24 词滑窗局部爆发池化，经锚定非对称离散坐标下降精调）、**域名自洽交易信免误伤护栏**，以及可选的**跨设备无冲突合并（CRDT）个性化在线学习器**（`OnlineLearner`）。
   - **轨道 3（`category` Gmail 风格六类收件箱分类）**：开箱支持 **`primary`（主要）**、**`purchases`（购物）**、**`social`（社交）**、**`updates`（动态）**、**`forums`（论坛）**、**`promotions`（推广）** 六类自动归类与置信度输出（`confidence_bps`），融合 RFC 2369/2919/3834 协议头特征、平台与角色词法及 `MMC2` 多分类残差模型。
-- **默认安全与 AI Agent 脱敏**：未显式验证的 `From:` 绝不自动享有内置品牌豁免；`score_eml` 直接解析顶层 RFC 5322 `Authentication-Results` 与首个外部公网 `Received` 跳点；单遍 HTML 净化器自动剔除隐藏 CSS 预览文字与脚本，支持零明文脱敏摘要（`redacted_for_agent`）。
+- **默认安全与 AI Agent 脱敏**：未显式验证的 `From:` 绝不自动享有内置品牌豁免；`score_eml` 直接解析顶层 RFC 5322 `Authentication-Results` 与首个外部公网 `Received` 跳点（用 `trusted_authserv_ids` 指定自己的收件服务器，即可忽略伪造的认证头）；单遍 HTML 净化器自动剔除隐藏 CSS 预览文字与脚本，支持零明文脱敏摘要（`redacted_for_agent`）。
 
 ---
 

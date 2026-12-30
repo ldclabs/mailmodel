@@ -17,6 +17,7 @@ pub fn run_score(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut eml_path: Option<PathBuf> = None;
     let mut sent: Vec<PathBuf> = Vec::new();
     let mut trusted: Vec<String> = Vec::new();
+    let mut servers: Vec<String> = Vec::new();
     let mut auth = AssumedAuth::None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -29,6 +30,10 @@ pub fn run_score(args: &[String]) -> Result<(), Box<dyn Error>> {
                 let val = iter.next().ok_or("--trust needs an address or domain")?;
                 trusted.push(val.clone());
             }
+            "--authserv" => {
+                let val = iter.next().ok_or("--authserv needs a server name")?;
+                servers.push(val.clone());
+            }
             "--auth" => {
                 let val = iter.next().ok_or("--auth needs pass, none, or fail")?;
                 auth = parse_auth(val)?;
@@ -39,10 +44,13 @@ pub fn run_score(args: &[String]) -> Result<(), Box<dyn Error>> {
             other => return Err(format!("unknown argument `{other}`").into()),
         }
     }
-    let path = eml_path.ok_or("usage: mailmodel score <file.eml> [--auth none|pass|fail] [--sent <path>] [--trust <addr|domain>]")?;
+    let path = eml_path.ok_or("usage: mailmodel score <file.eml> [--auth none|pass|fail] [--authserv <name>] [--sent <path>] [--trust <addr|domain>]")?;
     let mut trust = TrustContext::new();
     for t in &trusted {
         trust.add_trusted_sender(t);
+    }
+    for server in &servers {
+        trust.add_trusted_authserv_id(server);
     }
     for s in &sent {
         each_message(s, &mut |_, raw| trust.add_sent_eml(raw))?;
@@ -107,7 +115,7 @@ pub fn run_eval(args: &[String]) -> Result<(), Box<dyn Error>> {
                     words: 0,
                     evidence: Default::default(),
                 };
-                let v = mail_model::eml::with_scoring_message(raw, auth, |gm| {
+                let v = mail_model::eml::with_scoring_message(raw, auth, &trust, |gm| {
                     mail_model::policy::evaluate_observing(gm, &trust, None, None, |ext| {
                         row.words = mail_model::prior::unigram_slot_count(&ext.text.word_slots);
                         row.evidence = wording_evidence(gm, ext);

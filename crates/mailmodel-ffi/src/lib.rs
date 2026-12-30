@@ -59,9 +59,9 @@ struct SanitizedHtmlOut {
 
 #[derive(Deserialize)]
 struct SanitizeReq {
-    html: String,
+    html: Option<String>,
     #[serde(default, alias = "allowRemoteImages")]
-    allow_remote_images: bool,
+    allow_remote_images: Option<bool>,
 }
 
 fn today(day: Option<u16>) -> Result<u16, &'static str> {
@@ -240,11 +240,10 @@ pub unsafe extern "C" fn mailmodel_classify(
             Ok(v) => v,
             Err(e) => return FfiBuf::err_msg(e),
         };
-        let trust = TrustContext::from_lists(&opts.trusted_senders, &opts.known_correspondents);
         FfiBuf::ok_json(&classify_category_eml_with_context(
             raw,
             opts.default_auth,
-            &trust,
+            &opts.trust_context(),
         ))
     }
 }
@@ -256,7 +255,10 @@ pub unsafe extern "C" fn mailmodel_sanitize_html(ptr: *const u8, len: usize) -> 
         Ok(v) => v,
         Err(e) => return FfiBuf::err_msg(e),
     };
-    let res = sanitize_html(&req.html, req.allow_remote_images);
+    let res = sanitize_html(
+        req.html.as_deref().unwrap_or_default(),
+        req.allow_remote_images.unwrap_or_default(),
+    );
     FfiBuf::ok_json(&SanitizedHtmlOut {
         html: res.html,
         visible_text: res.facts.visible_text,
@@ -318,8 +320,9 @@ impl Session {
         &'a self,
         trusted: &[String],
         known: &[String],
+        authserv_ids: &[String],
     ) -> Cow<'a, TrustContext> {
-        if trusted.is_empty() && known.is_empty() {
+        if trusted.is_empty() && known.is_empty() && authserv_ids.is_empty() {
             return Cow::Borrowed(&self.trust);
         }
         let mut extended = self.trust.clone();
@@ -328,6 +331,9 @@ impl Session {
         }
         for entry in known {
             extended.add_correspondent(entry);
+        }
+        for id in authserv_ids {
+            extended.add_trusted_authserv_id(id);
         }
         Cow::Owned(extended)
     }
@@ -342,10 +348,7 @@ impl Session {
                 let salt = req.seed.as_ref().map(|s| derive_guard_salt(s.as_bytes()));
                 req.seed.zeroize();
                 *self = Self {
-                    trust: TrustContext::from_lists(
-                        &opts.trusted_senders,
-                        &opts.known_correspondents,
-                    ),
+                    trust: opts.trust_context(),
                     salt,
                     state: req.state,
                 };
@@ -359,7 +362,7 @@ impl Session {
                 } else {
                     (&opts.trusted_senders, &opts.known_correspondents)
                 };
-                let trust = self.effective_trust(trusted, known);
+                let trust = self.effective_trust(trusted, known, &opts.trusted_authserv_ids);
                 let verdict = if matches!(req.op, Operation::Eml) {
                     score_eml_with_context(raw, opts.default_auth, &trust, online, id)
                 } else {
@@ -375,7 +378,7 @@ impl Session {
                 } else {
                     (&opts.trusted_senders, &opts.known_correspondents)
                 };
-                let trust = self.effective_trust(trusted, known);
+                let trust = self.effective_trust(trusted, known, &opts.trusted_authserv_ids);
                 let assessment = if matches!(req.op, Operation::ClassifyEml) {
                     classify_category_eml_with_context(raw, opts.default_auth, &trust)
                 } else {

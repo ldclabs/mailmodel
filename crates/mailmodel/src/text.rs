@@ -332,7 +332,8 @@ pub(crate) fn analyze_for_scoring(
         auth,
         unsub_prose,
     ] = hits.map(|n| n != 0);
-    facts.off_platform_contact = off_platform;
+    facts.off_platform_contact =
+        off_platform || invites_to_wechat(&norm_subj) || invites_to_wechat(&norm_body);
     facts.crypto_demand = coin && demand;
     facts.scam_solicitation = (advance && money)
         || (extortion && ransom)
@@ -659,6 +660,40 @@ fn has_word_prefix(haystack_lower: &str, phrase: &str) -> bool {
     })
 }
 
+/// True if `lower` asks to add someone on WeChat by its short names `微` and `V` (`加微咨询`, `加V：abc123`).
+/// The same letters occur in `参加VIP活动`, `增加v4支持` and `添加微软账号`, so an account name or a word of
+/// invitation has to follow.
+fn invites_to_wechat(lower: &str) -> bool {
+    const INVITATIONS: &[&str] = &[
+        "咨询", "详聊", "详询", "详谈", "了解", "领取", "私聊", "好友", "进群", "入群", "获取",
+        "免费", "联系", "办理",
+    ];
+    lower.match_indices('加').any(|(at, add)| {
+        if lower[..at].ends_with(['参', '增', '追', '附']) {
+            return false;
+        }
+        let rest = &lower[at + add.len()..];
+        let (after, short) = if let Some(after) = rest.strip_prefix('微') {
+            (after, false)
+        } else if let Some(after) = rest.strip_prefix("vx").or_else(|| rest.strip_prefix('v')) {
+            (after, true)
+        } else {
+            return false;
+        };
+        let account = after.trim_start_matches([' ', ':', '：', '+', '号']);
+        let length = |part: fn(&u8) -> bool| account.bytes().take_while(part).count();
+        let ends = match after.chars().next() {
+            None => true,
+            Some(c) if short => matches!(c, ',' | ';' | '!' | '。' | '、' | '~' | '\n'),
+            Some(c) => !c.is_alphanumeric(),
+        };
+        ends || INVITATIONS.iter().any(|word| account.starts_with(word))
+            || length(u8::is_ascii_digit) >= 5
+            || ((!short || account.len() < after.len())
+                && length(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) >= 5)
+    })
+}
+
 static TEXT_PHRASES: LazyLock<PhraseIndex<24>> = LazyLock::new(|| {
     PhraseIndex::new([
         URGENCY_PHRASES,
@@ -679,8 +714,7 @@ static TEXT_PHRASES: LazyLock<PhraseIndex<24>> = LazyLock::new(|| {
             "微信同号",
             "加微信",
             "微信号",
-            "加微",
-            "加v",
+            "加v信",
         ],
         // coin
         &["btc", "bitcoin", "usdt", "trc20", "bc1q", "monero", "xmr"],

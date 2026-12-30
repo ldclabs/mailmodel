@@ -15,7 +15,7 @@ use crate::types::{
     AttachmentMeta, CategoryAssessment, CorrespondentOracle, GuardMessage, GuardVerdict,
     TransportAuth,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     OnceLock,
@@ -26,19 +26,24 @@ use std::sync::{
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedAttachment {
     /// Attachment basename (e.g. `"invoice.pdf"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub filename: String,
     /// MIME content type (e.g. `"application/pdf"`).
-    #[serde(default, alias = "type", alias = "contentType")]
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        alias = "type",
+        alias = "contentType"
+    )]
     pub content_type: String,
     /// Decoded byte length.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub size: u64,
     /// True if referenced as an inline `cid:` raster image inside `html`.
-    #[serde(default, alias = "isInlineCid")]
+    #[serde(default, deserialize_with = "null_default", alias = "isInlineCid")]
     pub is_inline_cid: bool,
     /// True if carried as an external cloud-storage attachment link.
-    #[serde(default, alias = "isCloudLink")]
+    #[serde(default, deserialize_with = "null_default", alias = "isCloudLink")]
     pub is_cloud_link: bool,
 }
 
@@ -46,13 +51,13 @@ pub struct OwnedAttachment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageInput {
     /// `Subject` header.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub subject: String,
     /// Visible `From` header (`"Display Name <user@domain>"` or `"user@domain"`).
-    #[serde(default, alias = "fromAddr")]
+    #[serde(default, deserialize_with = "null_default", alias = "fromAddr")]
     pub from: String,
     /// Author `Reply-To` header entries.
-    #[serde(default, alias = "replyTo")]
+    #[serde(default, deserialize_with = "null_default", alias = "replyTo")]
     pub reply_to: Vec<String>,
     /// Envelope `MAIL FROM` / `Return-Path` address.
     #[serde(default, alias = "mailFrom")]
@@ -61,37 +66,45 @@ pub struct MessageInput {
     #[serde(default, alias = "rcptTo")]
     pub rcpt_to: Option<String>,
     /// Plain-text body.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub text: String,
     /// Raw HTML body (`None` if plain-text only).
     #[serde(default, alias = "rawHtml")]
     pub html: Option<String>,
     /// Whether the body is present (`true` by default).
-    #[serde(default = "default_true", alias = "bodyPresent")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "null_is_true",
+        alias = "bodyPresent"
+    )]
     pub body_present: bool,
     /// Attachment metadata list.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub attachments: Vec<OwnedAttachment>,
     /// True when `List-Unsubscribe` or `List-Id` headers are present.
-    #[serde(default, alias = "hasListHeaders")]
+    #[serde(default, deserialize_with = "null_default", alias = "hasListHeaders")]
     pub has_list_headers: bool,
     /// True when `List-Id`, `Mailing-List`, or `X-Mailing-List` headers are present.
-    #[serde(default, alias = "hasListId")]
+    #[serde(default, deserialize_with = "null_default", alias = "hasListId")]
     pub has_list_id: bool,
     /// True when `List-Post` (not `NO`) or `Precedence: list` headers are present.
-    #[serde(default, alias = "hasListPost")]
+    #[serde(default, deserialize_with = "null_default", alias = "hasListPost")]
     pub has_list_post: bool,
     /// True when `List-Unsubscribe` header is present.
-    #[serde(default, alias = "hasListUnsubscribe")]
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        alias = "hasListUnsubscribe"
+    )]
     pub has_list_unsubscribe: bool,
     /// True when `Auto-Submitted` (not `no`) or `Precedence: bulk` headers are present.
-    #[serde(default, alias = "isAutoSubmitted")]
+    #[serde(default, deserialize_with = "null_default", alias = "isAutoSubmitted")]
     pub is_auto_submitted: bool,
     /// True when `In-Reply-To` or `References` headers are present.
-    #[serde(default, alias = "hasThreadHeaders")]
+    #[serde(default, deserialize_with = "null_default", alias = "hasThreadHeaders")]
     pub has_thread_headers: bool,
     /// True when structured headers mark the sender as an automated or delegated AI agent.
-    #[serde(default, alias = "isAiOrigin")]
+    #[serde(default, deserialize_with = "null_default", alias = "isAiOrigin")]
     pub is_ai_origin: bool,
     /// Shorthand authentication flag when full `auth` is omitted:
     /// - `Some(true)` sets `author_pass = Some(true), dmarc_pass = Some(true)`;
@@ -105,16 +118,33 @@ pub struct MessageInput {
     /// User-configured trusted sender addresses (`"friend@example.com"`) or non-freemail domains
     /// (`"mybank.com"`). Domain entries on public freemail providers (`gmail.com`, etc.) are
     /// ignored automatically to prevent broad spoofing bypasses.
-    #[serde(default, alias = "trustedSenders")]
+    #[serde(default, deserialize_with = "null_default", alias = "trustedSenders")]
     pub trusted_senders: Vec<String>,
     /// Prior recipients / correspondents (`"Alice Chen <alice@partner.org>"` or `"bob@acme.com"`),
     /// enabling both BEC cousin/homograph domain detection and display-name impersonation checks.
-    #[serde(default, alias = "knownCorrespondents")]
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        alias = "knownCorrespondents"
+    )]
     pub known_correspondents: Vec<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Read `null` like a missing field. Hosts pass it for a header or body that a message lacks.
+pub(crate) fn null_default<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(from)?.unwrap_or_default())
+}
+
+fn null_is_true<'de, D: Deserializer<'de>>(from: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(from)?.unwrap_or(true))
 }
 
 impl Default for MessageInput {
@@ -274,6 +304,7 @@ pub struct TrustContext {
     lookups: AtomicUsize,
     lookalike_index: OnceLock<LookalikeIndex>,
     people: HashMap<String, Vec<String>>,
+    authserv_ids: HashSet<String>,
 }
 
 impl Clone for TrustContext {
@@ -287,6 +318,7 @@ impl Clone for TrustContext {
             lookups: AtomicUsize::new(0),
             lookalike_index: OnceLock::new(),
             people: self.people.clone(),
+            authserv_ids: self.authserv_ids.clone(),
         }
     }
 }
@@ -308,6 +340,7 @@ impl TrustContext {
             lookups: AtomicUsize::new(0),
             lookalike_index: OnceLock::new(),
             people: HashMap::new(),
+            authserv_ids: HashSet::new(),
         };
         for entry in trusted {
             ctx.add_trusted_sender(entry);
@@ -358,6 +391,20 @@ impl TrustContext {
                 self.insert_correspondent_domain(reg);
             }
         }
+    }
+
+    /// Name a receiving server whose `Authentication-Results` headers may be believed (`"mx.example.com"`).
+    /// Once one is named, `.eml` parsing ignores those headers under any other name as forged.
+    pub fn add_trusted_authserv_id(&mut self, id: &str) {
+        let id = id.trim().to_ascii_lowercase();
+        if !id.is_empty() {
+            self.authserv_ids.insert(id);
+        }
+    }
+
+    #[cfg(feature = "eml")]
+    pub(crate) fn believes_authserv(&self, lowercase_id: &str) -> bool {
+        self.authserv_ids.is_empty() || self.authserv_ids.contains(lowercase_id)
     }
 
     /// Add a previous correspondent (`"Bob Lin <bob@acme.example>"` or `"bob@acme.example"`).

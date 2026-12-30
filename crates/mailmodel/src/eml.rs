@@ -2,7 +2,7 @@
 //! external `Received` hop reputation extraction, and benchmark evaluation helpers.
 
 use crate::html::visible_text;
-use crate::links::{parse_sender, registrable_domain};
+use crate::links::{parse_sender, percent_decode, registrable_domain};
 use crate::online::MailGuardStateV1;
 use crate::policy::evaluate;
 use crate::sdk::{MessageInput, OwnedAttachment, TrustContext};
@@ -12,7 +12,8 @@ use crate::types::{
 use mail_parser::{AddressList, HeaderForm, HeaderName, MessageParser, PartKind, PartRole};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::net::IpAddr;
@@ -35,14 +36,35 @@ pub enum AssumedAuth {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EmlOptions {
     /// Fallback authentication when no `Authentication-Results` header is present (`"none"` by default).
-    #[serde(default, alias = "defaultAuth")]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "defaultAuth"
+    )]
     pub default_auth: AssumedAuth,
     /// Explicit trusted sender addresses or non-freemail domains.
-    #[serde(default, alias = "trustedSenders")]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "trustedSenders"
+    )]
     pub trusted_senders: Vec<String>,
     /// Prior correspondents (`"Name <addr@domain>"` or `"addr@domain"`).
-    #[serde(default, alias = "knownCorrespondents")]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "knownCorrespondents"
+    )]
     pub known_correspondents: Vec<String>,
+    /// Names (`authserv-id`) under which the receiving server writes `Authentication-Results`, such as
+    /// `"mx.example.com"`. If given, headers under any other name are ignored as forged. If empty, the
+    /// topmost header is believed, which is safe only behind a server that always writes its own.
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "trustedAuthservIds"
+    )]
+    pub trusted_authserv_ids: Vec<String>,
 }
 
 /// Parsed `.eml` fields ready for [`crate::score`] or inspection.
@@ -59,7 +81,17 @@ pub struct ParsedEml {
 /// Parse a raw RFC 5322 `.eml` byte slice into [`ParsedEml`], deriving `TransportAuth` from
 /// topmost `Authentication-Results` and external public-IP `Received` trace headers.
 pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
-    with_parts(raw, default_auth, true, |mut parsed, text, html| {
+    parse_eml_with_context(raw, default_auth, &TrustContext::new())
+}
+
+/// Same as [`parse_eml`], believing only the `Authentication-Results` of the servers named in `trust`
+/// (see [`TrustContext::add_trusted_authserv_id`]).
+pub fn parse_eml_with_context(
+    raw: &[u8],
+    default_auth: AssumedAuth,
+    trust: &TrustContext,
+) -> ParsedEml {
+    with_parts(raw, default_auth, trust, true, |mut parsed, text, html| {
         parsed.message.text = text.into_owned();
         parsed.message.html = html.map(Cow::into_owned);
         parsed
@@ -71,9 +103,10 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
 pub fn with_scoring_message<T>(
     raw: &[u8],
     auth: AssumedAuth,
+    trust: &TrustContext,
     score: impl FnOnce(&crate::GuardMessage<'_>) -> T,
 ) -> T {
-    with_parts(raw, auth, false, |parsed, text, html| {
+    with_parts(raw, auth, trust, false, |parsed, text, html| {
         parsed.message.with_guard_message(|msg| {
             score(&crate::GuardMessage {
                 text: &text,
@@ -87,6 +120,7 @@ pub fn with_scoring_message<T>(
 fn with_parts<T>(
     raw: &[u8],
     default_auth: AssumedAuth,
+    trust: &TrustContext,
     owned_fallback: bool,
     consume: impl FnOnce(ParsedEml, Cow<'_, str>, Option<Cow<'_, str>>) -> T,
 ) -> T {
@@ -94,7 +128,12 @@ fn with_parts<T>(
         return consume(
             ParsedEml {
                 message: MessageInput {
-                    auth: Some(extract_transport_auth(raw, "", default_auth)),
+                    auth: Some(auth_from_headers(
+                        &RawHeaders::read(raw),
+                        "",
+                        default_auth,
+                        trust,
+                    )),
                     body_present: false,
                     ..MessageInput::default()
                 },
@@ -192,6 +231,7 @@ fn with_parts<T>(
         .then(|| join_bodies(message.html_bodies()))
         .flatten();
 
+    let cid_references = LazyCell::new(|| cid_references(html_body.as_deref().unwrap_or("")));
     let attachments: Vec<OwnedAttachment> = message
         .root()
         .parts()
@@ -217,9 +257,7 @@ fn with_parts<T>(
                 .to_ascii_lowercase();
             let is_inline_cid = base_mime.starts_with("image/")
                 && !cid_clean.is_empty()
-                && html_body.as_deref().is_some_and(|h| {
-                    contains_ignore_ascii_case(h.as_bytes(), b"cid:", cid_clean.as_bytes())
-                });
+                && cid_references.contains(&cid_clean);
             OwnedAttachment {
                 filename,
                 content_type,
@@ -241,7 +279,7 @@ fn with_parts<T>(
         .map(|v| parse_sender(v).address)
         .find(|s| !s.is_empty());
 
-    let auth = auth_from_headers(&headers, &from, default_auth);
+    let auth = auth_from_headers(&headers, &from, default_auth, trust);
 
     let parsed = ParsedEml {
         message: MessageInput {
@@ -274,8 +312,7 @@ fn with_parts<T>(
 
 /// Score a raw RFC 5322 `.eml` message statelessly.
 pub fn score_eml(raw: &[u8], opts: &EmlOptions) -> GuardVerdict {
-    let trust = TrustContext::from_lists(&opts.trusted_senders, &opts.known_correspondents);
-    score_eml_with_context(raw, opts.default_auth, &trust, None, None)
+    score_eml_with_context(raw, opts.default_auth, &opts.trust_context(), None, None)
 }
 
 /// Classify raw mail with pre-indexed contacts without scoring the other tracks.
@@ -284,7 +321,9 @@ pub fn classify_category_eml_with_context(
     auth: AssumedAuth,
     trust: &TrustContext,
 ) -> crate::CategoryAssessment {
-    with_scoring_message(raw, auth, |msg| crate::category::classify(msg, trust))
+    with_scoring_message(raw, auth, trust, |msg| {
+        crate::category::classify(msg, trust)
+    })
 }
 
 /// Score a raw RFC 5322 `.eml` message with a pre-built [`TrustContext`] and optional CRDT state.
@@ -295,9 +334,20 @@ pub fn score_eml_with_context(
     state: Option<(&MailGuardStateV1, &[u8; 16])>,
     message_id: Option<&str>,
 ) -> GuardVerdict {
-    with_scoring_message(raw, default_auth, |msg| {
+    with_scoring_message(raw, default_auth, trust, |msg| {
         evaluate(msg, trust, state, message_id)
     })
+}
+
+impl EmlOptions {
+    /// Index the contacts and authentication servers of these options.
+    pub fn trust_context(&self) -> TrustContext {
+        let mut trust = TrustContext::from_lists(&self.trusted_senders, &self.known_correspondents);
+        for id in &self.trusted_authserv_ids {
+            trust.add_trusted_authserv_id(id);
+        }
+        trust
+    }
 }
 
 impl TrustContext {
@@ -320,13 +370,19 @@ impl TrustContext {
 }
 
 /// Derive [`TransportAuth`] from topmost `Authentication-Results` and external `Received` trace hops.
+/// Whoever wrote the topmost header is believed. Use [`parse_eml_with_context`] to name the server.
 pub fn extract_transport_auth(raw: &[u8], from: &str, assumed: AssumedAuth) -> TransportAuth {
-    auth_from_headers(&RawHeaders::read(raw), from, assumed)
+    auth_from_headers(&RawHeaders::read(raw), from, assumed, &TrustContext::new())
 }
 
-fn auth_from_headers(headers: &RawHeaders<'_>, from: &str, assumed: AssumedAuth) -> TransportAuth {
+fn auth_from_headers(
+    headers: &RawHeaders<'_>,
+    from: &str,
+    assumed: AssumedAuth,
+    trust: &TrustContext,
+) -> TransportAuth {
     let (helo_suspect, ptr_missing) = hop_reputation(headers);
-    let Some(clauses) = receiving_auth_clauses(headers) else {
+    let Some(clauses) = receiving_auth_clauses(headers, trust) else {
         let (dmarc_pass, author_pass) = match assumed {
             AssumedAuth::Pass => (Some(true), Some(true)),
             AssumedAuth::None => (None, Some(false)),
@@ -539,7 +595,7 @@ impl<'a> RawHeaders<'a> {
     }
 }
 
-fn receiving_auth_clauses(headers: &RawHeaders<'_>) -> Option<Vec<String>> {
+fn receiving_auth_clauses(headers: &RawHeaders<'_>, trust: &TrustContext) -> Option<Vec<String>> {
     let mut authserv: Option<String> = None;
     let mut external_hops = 0usize;
     let mut clauses = Vec::new();
@@ -563,6 +619,11 @@ fn receiving_auth_clauses(headers: &RawHeaders<'_>) -> Option<Vec<String>> {
         let cleaned = strip_header_comments(&value.to_ascii_lowercase());
         let mut parts = split_unquoted_semicolons(&cleaned);
         let server = parts.next().unwrap_or_default();
+        // An optional version number may follow the name.
+        let name = server.split_whitespace().next().unwrap_or_default();
+        if !trust.believes_authserv(name.trim_matches('"')) {
+            continue;
+        }
         match &authserv {
             None => authserv = Some(server.to_owned()),
             Some(expected) if !expected.is_empty() && expected == server => {}
@@ -664,31 +725,28 @@ fn join_bodies<'a>(parts: impl Iterator<Item = Cow<'a, str>>) -> Option<Cow<'a, 
     })
 }
 
-fn contains_ignore_ascii_case(haystack: &[u8], prefix: &[u8], suffix: &[u8]) -> bool {
-    let total = prefix.len() + suffix.len();
-    if total == 0 || haystack.len() < total {
-        return false;
-    }
-    let first_lo = prefix[0].to_ascii_lowercase();
-    let first_hi = prefix[0].to_ascii_uppercase();
-    let limit = haystack.len() - total;
-    let mut i = 0;
-    while i <= limit {
-        let Some(rel) = haystack[i..=limit]
-            .iter()
-            .position(|&b| b == first_lo || b == first_hi)
-        else {
-            return false;
-        };
-        let at = i + rel;
-        if haystack[at..at + prefix.len()].eq_ignore_ascii_case(prefix)
-            && haystack[at + prefix.len()..at + total].eq_ignore_ascii_case(suffix)
-        {
-            return true;
+/// Lowercase `Content-ID`s that `html` refers to, collected in one pass however many images there are.
+fn cid_references(html: &str) -> HashSet<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = HashSet::new();
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("cid:") {
+        rest = &rest[at + 4..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(rest.len());
+        let (reference, tail) = rest.split_at(end);
+        rest = tail;
+        // In CSS the reference ends at a parenthesis or an encoded quote: `url(&quot;cid:a&quot;)`.
+        let in_css = reference.split([')', '&']).next().unwrap_or(reference);
+        for id in [reference, in_css] {
+            out.insert(id.to_owned());
+            if id.contains('%') {
+                out.insert(percent_decode(id).to_ascii_lowercase());
+            }
         }
-        i = at + 1;
     }
-    false
+    out
 }
 
 fn sanitize_filename(raw: &str) -> String {

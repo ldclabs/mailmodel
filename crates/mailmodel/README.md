@@ -101,6 +101,8 @@ let opts = EmlOptions {
     default_auth: AssumedAuth::None,
     trusted_senders: vec!["alerts@mybank.com".into()],
     known_correspondents: vec!["Bob Lin <bob@acme.example>".into()],
+    // The name your own receiving server writes into Authentication-Results.
+    trusted_authserv_ids: vec!["mx.mycompany.example".into()],
 };
 
 let verdict = score_eml(raw_eml_bytes, &opts);
@@ -111,6 +113,8 @@ if verdict.spam.flagged {
     println!("Folded as spam ({} bps): {:?}", verdict.spam.probability_bps, verdict.spam.reasons);
 }
 ```
+
+> **Security note**: Without `trusted_authserv_ids`, the topmost `Authentication-Results` header is believed whoever wrote it, so a sender can forge one unless your server always adds its own above. Name your server to have every other one ignored. The server must also remove incoming headers that carry its own name (RFC 8601, section 5).
 
 To build a reusable [`TrustContext`] from an archive of Sent `.eml` messages once and evaluate thousands of incoming messages in parallel:
 

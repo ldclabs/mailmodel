@@ -89,79 +89,99 @@ export interface GuardVerdict {
 }
 
 export interface AttachmentInput {
-  filename?: string;
-  contentType?: string;
-  content_type?: string;
-  type?: string;
-  size?: number;
-  isInlineCid?: boolean;
-  is_inline_cid?: boolean;
-  isCloudLink?: boolean;
-  is_cloud_link?: boolean;
+  filename?: string | null;
+  contentType?: string | null;
+  content_type?: string | null;
+  type?: string | null;
+  size?: number | null;
+  isInlineCid?: boolean | null;
+  is_inline_cid?: boolean | null;
+  isCloudLink?: boolean | null;
+  is_cloud_link?: boolean | null;
 }
 
+/** `dmarcPass: true` alone proves the author domain. A `false` in either result overrides it. */
 export interface TransportAuthInput {
-  source?: MessageSource;
+  source?: MessageSource | null;
+  dmarcPass?: boolean | null;
   dmarc_pass?: boolean | null;
+  authorPass?: boolean | null;
   author_pass?: boolean | null;
-  crypto_signature_verified?: boolean;
-  outer_from_mismatch?: boolean;
-  resealed_forward?: boolean;
-  dnsbl_hits?: number;
-  mx_dnsbl_hits?: number;
-  uri_dnsbl_hits?: number;
-  mx_uri_dnsbl_hits?: number;
+  cryptoSignatureVerified?: boolean | null;
+  crypto_signature_verified?: boolean | null;
+  outerFromMismatch?: boolean | null;
+  outer_from_mismatch?: boolean | null;
+  resealedForward?: boolean | null;
+  resealed_forward?: boolean | null;
+  dnsblHits?: number | null;
+  dnsbl_hits?: number | null;
+  mxDnsblHits?: number | null;
+  mx_dnsbl_hits?: number | null;
+  uriDnsblHits?: number | null;
+  uri_dnsbl_hits?: number | null;
+  mxUriDnsblHits?: number | null;
+  mx_uri_dnsbl_hits?: number | null;
+  domainAgeDays?: number | null;
   domain_age_days?: number | null;
-  ptr_missing?: boolean;
-  helo_suspect?: boolean;
+  ptrMissing?: boolean | null;
+  ptr_missing?: boolean | null;
+  heloSuspect?: boolean | null;
+  helo_suspect?: boolean | null;
 }
 
 export interface MessageInput {
-  subject?: string;
-  from?: string;
-  fromAddr?: string;
-  replyTo?: string[];
-  reply_to?: string[];
+  subject?: string | null;
+  from?: string | null;
+  fromAddr?: string | null;
+  replyTo?: string[] | null;
+  reply_to?: string[] | null;
   mailFrom?: string | null;
   mail_from?: string | null;
   rcptTo?: string | null;
   rcpt_to?: string | null;
-  text?: string;
+  text?: string | null;
   html?: string | null;
   rawHtml?: string | null;
-  bodyPresent?: boolean;
-  body_present?: boolean;
-  attachments?: AttachmentInput[];
-  hasListHeaders?: boolean;
-  has_list_headers?: boolean;
-  hasListId?: boolean;
-  has_list_id?: boolean;
-  hasListPost?: boolean;
-  has_list_post?: boolean;
-  hasListUnsubscribe?: boolean;
-  has_list_unsubscribe?: boolean;
-  isAutoSubmitted?: boolean;
-  is_auto_submitted?: boolean;
-  hasThreadHeaders?: boolean;
-  has_thread_headers?: boolean;
-  isAiOrigin?: boolean;
-  is_ai_origin?: boolean;
+  bodyPresent?: boolean | null;
+  body_present?: boolean | null;
+  attachments?: AttachmentInput[] | null;
+  hasListHeaders?: boolean | null;
+  has_list_headers?: boolean | null;
+  hasListId?: boolean | null;
+  has_list_id?: boolean | null;
+  hasListPost?: boolean | null;
+  has_list_post?: boolean | null;
+  hasListUnsubscribe?: boolean | null;
+  has_list_unsubscribe?: boolean | null;
+  isAutoSubmitted?: boolean | null;
+  is_auto_submitted?: boolean | null;
+  hasThreadHeaders?: boolean | null;
+  has_thread_headers?: boolean | null;
+  isAiOrigin?: boolean | null;
+  is_ai_origin?: boolean | null;
   senderVerified?: boolean | null;
   sender_verified?: boolean | null;
   auth?: TransportAuthInput | null;
-  trustedSenders?: string[];
-  trusted_senders?: string[];
-  knownCorrespondents?: string[];
-  known_correspondents?: string[];
+  trustedSenders?: string[] | null;
+  trusted_senders?: string[] | null;
+  knownCorrespondents?: string[] | null;
+  known_correspondents?: string[] | null;
 }
 
 export interface EmlOptions {
-  defaultAuth?: AssumedAuth;
-  default_auth?: AssumedAuth;
-  trustedSenders?: string[];
-  trusted_senders?: string[];
-  knownCorrespondents?: string[];
-  known_correspondents?: string[];
+  defaultAuth?: AssumedAuth | null;
+  default_auth?: AssumedAuth | null;
+  trustedSenders?: string[] | null;
+  trusted_senders?: string[] | null;
+  knownCorrespondents?: string[] | null;
+  known_correspondents?: string[] | null;
+  /**
+   * Names (`authserv-id`) under which your receiving server writes `Authentication-Results`, such as
+   * `"mx.example.com"`. Headers under any other name are then ignored as forged. Without it the topmost
+   * header is believed, which is safe only behind a server that always writes its own.
+   */
+  trustedAuthservIds?: string[] | null;
+  trusted_authserv_ids?: string[] | null;
 }
 
 export interface SanitizedHtml {

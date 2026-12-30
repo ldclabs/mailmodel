@@ -2,8 +2,8 @@
 //! and protected brand impersonation table (covering global, Chinese, Web3, and dMsg brands).
 
 use crate::links::{
-    ParsedSender, is_country_site, is_exact_freemail_domain, is_well_known_domain,
-    registrable_domain,
+    ParsedSender, is_cheap_promo_gtld, is_country_site, is_exact_freemail_domain,
+    is_free_cloud_host, is_high_abuse_gtld, is_well_known_domain, registrable_domain,
 };
 use crate::text::{is_cjk_char, normalize};
 use icu_normalizer::DecomposingNormalizerBorrowed;
@@ -35,16 +35,138 @@ impl ProtectedBrand {
             })
     }
 
-    /// True if a display name, split into [`name_words`], presents its sender as this brand.
-    fn is_named_by(&self, words: &[String]) -> bool {
+    /// True if a display name, split into [`name_words`], presents its sender at `registrable` as this
+    /// brand.
+    fn is_named_by(&self, words: &[String], registrable: &str) -> bool {
         self.tokens.iter().any(|&token| {
             if !token.is_ascii() {
                 return words.concat().contains(token);
             }
-            (0..words.len()).any(|start| spells(&words[start..], token))
-                || words.iter().any(|word| has_bait_affix(word, token))
+            (0..words.len()).any(|start| {
+                spells(&words[start..], token)
+                    && !(EVERYDAY_NAMES.contains(&token) && is_namesake(words, start, registrable))
+            }) || words.iter().any(|word| has_bait_affix(word, token))
         })
     }
+}
+
+/// Brand names that are ordinary words too, so other people and companies carry them.
+const EVERYDAY_NAMES: &[&str] = &["amazon", "apple", "stripe"];
+
+/// Words that go with a brand name when someone writes as the brand, besides [`BAIT_AFFIXES`].
+const COMPANY_WORDS: &[&str] = &[
+    "app",
+    "business",
+    "card",
+    "care",
+    "center",
+    "centre",
+    "client",
+    "cliente",
+    "clientes",
+    "clients",
+    "compte",
+    "conta",
+    "cuenta",
+    "customer",
+    "customers",
+    "delivery",
+    "department",
+    "developer",
+    "from",
+    "gift",
+    "info",
+    "konto",
+    "kundenservice",
+    "member",
+    "membership",
+    "music",
+    "noreply",
+    "notification",
+    "notifications",
+    "official",
+    "order",
+    "orders",
+    "prime",
+    "refund",
+    "refunds",
+    "reply",
+    "return",
+    "returns",
+    "reward",
+    "rewards",
+    "seguridad",
+    "seller",
+    "servicio",
+    "shipping",
+    "shop",
+    "sicherheit",
+    "store",
+    "subscription",
+    "sécurité",
+    "your",
+];
+
+/// True if the everyday word at `start` belongs to another name. It does behind other ordinary words
+/// (`Fiona Apple`, `Big Apple Circus`). In front (`Amazon Watch`, `Apple Chen`) the domain has to bear the
+/// whole name as well (`amazonwatch.org`), and not one that costs next to nothing.
+fn is_namesake(words: &[String], start: usize, registrable: &str) -> bool {
+    let mut others = words
+        .iter()
+        .enumerate()
+        .filter(|&(at, _)| at != start)
+        .map(|(_, word)| word.as_str())
+        .peekable();
+    if others.peek().is_none()
+        || others.any(|word| {
+            // `Amazon.es`, `Apple Inc`, `My Apple`
+            word.chars().count() < 3
+                || matches!(word, "com" | "inc" | "ltd" | "llc" | "via")
+                || word.chars().any(is_cjk_char)
+                || BAIT_AFFIXES.binary_search(&word).is_ok()
+                || COMPANY_WORDS.binary_search(&word).is_ok()
+        })
+    {
+        return false;
+    }
+    start > 0
+        || (!is_throwaway_site(registrable)
+            && primary_domain_label(registrable).replace('-', "") == words.concat())
+}
+
+/// True for a domain that anyone gets for nothing or next to nothing: a page on a free host, or a name under
+/// a TLD known for abuse and bulk mail.
+fn is_throwaway_site(registrable: &str) -> bool {
+    is_high_abuse_gtld(registrable)
+        || is_cheap_promo_gtld(registrable)
+        || is_free_cloud_host(registrable)
+}
+
+/// The brand whose whole domain a host puts in front of its own (`www.paypal.com.account-check.top`), so that
+/// a narrow screen shows only that part. Proxies and content networks build hosts the same way
+/// (`outlook.office.com.mcas.ms`), but under domains that are neither throwaway nor bait.
+pub(crate) fn brand_before_domain(host: &str, registrable: &str) -> Option<&'static str> {
+    let front = host.strip_suffix(registrable)?.strip_suffix('.')?;
+    if !front.contains('.')
+        || is_brand_domain(registrable)
+        || !(is_throwaway_site(registrable)
+            || primary_domain_label(registrable)
+                .split('-')
+                .any(|part| BAIT_AFFIXES.binary_search(&part).is_ok()))
+    {
+        return None;
+    }
+    let labels: Vec<&str> = front.split('.').collect();
+    let shown = (0..labels.len())
+        .flat_map(|start| [start + 2, start + 3].map(|end| labels.get(start..end)))
+        .flatten()
+        .filter(|domain| domain[0].len() >= 3)
+        .map(|domain| domain.join("."))
+        .find(|domain| is_brand_domain(domain))?;
+    PROTECTED_BRANDS
+        .iter()
+        .find(|brand| brand.owns(&shown))
+        .map(|brand| brand.label)
 }
 
 /// Curated high-value impersonation targets across finance, cloud/dev, Chinese platforms, Web3, and dMsg.
@@ -588,7 +710,9 @@ impl DomainLook {
             || has_bait_affix(name, real)
     }
 
-    /// The protected brand this domain could pass for (e.g. `metamask-sync.pages.dev`).
+    /// The protected brand this domain could pass for (e.g. `metamask-sync.pages.dev`), or whose very name
+    /// it takes where that costs nothing (`metamask.pages.dev`, `paypal.top`). Elsewhere the same name may
+    /// well be another company's.
     pub fn imitated_brand(&self) -> Option<&'static str> {
         if self.genuine {
             return None;
@@ -597,6 +721,13 @@ impl DomainLook {
             .iter()
             .find(|(_, name)| self.imitates(name))
             .map(|(brand, _)| *brand)
+            .or_else(|| {
+                PROTECTED_BRANDS
+                    .iter()
+                    .find(|brand| brand.tokens.contains(&self.name()))
+                    .filter(|_| is_throwaway_site(&self.domain))
+                    .map(|brand| brand.label)
+            })
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -604,42 +735,17 @@ impl DomainLook {
     }
 }
 
-/// Enumerate candidate target base labels obtained by stripping one or more leading/trailing
-/// [`BAIT_AFFIXES`] (with or without hyphens) from `name`, enabling O(1) lookup against known labels.
+/// Visit every name of four letters or more that `name` holds with nothing but bait words around it, so each
+/// can be looked up among known names. These are the names for which [`has_bait_affix`] is true.
 pub(crate) fn visit_bait_bases<'a>(name: &'a str, mut visit: impl FnMut(&'a str)) {
-    // Strip trailing bait affixes iteratively (`acme-billing-verify` -> `acme-billing` -> `acme`).
-    let mut right = name;
-    for _ in 0..4 {
-        let mut stripped = None;
-        for &affix in BAIT_AFFIXES {
-            if let Some(rest) = right.strip_suffix(affix) {
-                let base = rest.trim_end_matches('-');
-                if base.len() >= 4 {
-                    visit(base);
-                    stripped = Some(base);
-                    break;
-                }
-            }
+    for (at, _) in name.char_indices().skip(1) {
+        let (front, back) = name.split_at(at);
+        if front.len() >= 4 && is_all_bait(back) {
+            visit(front);
         }
-        let Some(next) = stripped else { break };
-        right = next;
-    }
-    // Strip leading bait affixes iteratively (`secure-verify-acme` -> `verify-acme` -> `acme`).
-    let mut left = name;
-    for _ in 0..4 {
-        let mut stripped = None;
-        for &affix in BAIT_AFFIXES {
-            if let Some(rest) = left.strip_prefix(affix) {
-                let base = rest.trim_start_matches('-');
-                if base.len() >= 4 {
-                    visit(base);
-                    stripped = Some(base);
-                    break;
-                }
-            }
+        if back.len() >= 4 && is_all_bait(front) {
+            visit(back);
         }
-        let Some(next) = stripped else { break };
-        left = next;
     }
 }
 
@@ -650,14 +756,17 @@ pub fn is_lookalike_domain(candidate: &str, target: &str) -> bool {
 
 /// True if `name` is `real` with nothing but bait words in front of or behind it.
 pub(crate) fn has_bait_affix(name: &str, real: &str) -> bool {
-    let is_bait = |rest: &str| {
-        let rest = rest.trim_matches('-');
-        !rest.is_empty()
-            && rest
-                .split('-')
-                .all(|part| BAIT_AFFIXES.binary_search(&part).is_ok())
-    };
-    name.strip_prefix(real).is_some_and(is_bait) || name.strip_suffix(real).is_some_and(is_bait)
+    name.strip_prefix(real).is_some_and(is_all_bait)
+        || name.strip_suffix(real).is_some_and(is_all_bait)
+}
+
+/// True if `rest`, what a name has besides a known one, is bait words and hyphens only.
+fn is_all_bait(rest: &str) -> bool {
+    let rest = rest.trim_matches('-');
+    !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|part| BAIT_AFFIXES.binary_search(&part).is_ok())
 }
 
 /// True if `name` is `real` with two neighbouring letters swapped or a letter doubled or halved. From
@@ -728,12 +837,16 @@ pub fn detect_brand_impersonation(sender: &ParsedSender) -> Option<(&'static str
             !forwarded
                 && (anyone || sender.registrable.is_empty() || !brand.owns(&sender.registrable))
                 && !(github_account && brand.label == "GitHub")
-                && brand.is_named_by(&words)
+                && brand.is_named_by(&words, &sender.registrable)
         })
         .map(|brand| brand.label)
         .or_else(|| {
             (!sender.registrable.is_empty())
-                .then(|| DomainLook::new(&sender.registrable).imitated_brand())
+                .then(|| {
+                    DomainLook::new(&sender.registrable)
+                        .imitated_brand()
+                        .or_else(|| brand_before_domain(&sender.domain, &sender.registrable))
+                })
                 .flatten()
         })?;
     let shown_domain = if sender.registrable.is_empty() {
@@ -808,5 +921,24 @@ mod tests {
     #[test]
     fn bait_affixes_table_is_strictly_sorted() {
         assert!(BAIT_AFFIXES.windows(2).all(|w| w[0] < w[1]));
+        assert!(COMPANY_WORDS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn bait_bases_are_found_for_every_affix_on_either_side() {
+        for affix in BAIT_AFFIXES {
+            for name in [
+                format!("{affix}-acme"),
+                format!("{affix}acme"),
+                format!("acme-{affix}"),
+                format!("acme{affix}"),
+                format!("acme-{affix}-verify"),
+            ] {
+                assert!(has_bait_affix(&name, "acme"), "{name}");
+                let mut found = false;
+                visit_bait_bases(&name, |base| found |= base == "acme");
+                assert!(found, "{name}");
+            }
+        }
     }
 }

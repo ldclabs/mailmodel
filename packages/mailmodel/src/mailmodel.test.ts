@@ -19,6 +19,7 @@ import {
   type GuardReason,
   type GuardReasonCode,
   type GuardVerdict,
+  type MessageInput,
 } from "./index.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -245,6 +246,50 @@ test("6-way Gmail inbox categorization classifies primary, purchases, social, up
     }).category,
     "promotions"
   );
+});
+
+test("null fields, cut strings and camelCase auth facts are read like the rest", () => {
+  const message = { from: "Billing <billing@xinghe-tech.example>", subject: "Your invoice #1042 is ready" };
+  assert.deepEqual(
+    score({ ...message, text: null, replyTo: null, attachments: null, bodyPresent: null }),
+    score(message)
+  );
+  const cut = "Thanks \u{1F600}".slice(0, -1);
+  const literal = String.raw`C:\ud83d and \\ud83d`;
+  assert.deepEqual(score({ ...message, text: cut }), score({ ...message, text: "Thanks \ufffd" }));
+  assert.equal(sanitizeHtml(`<p>${cut}</p>`).visible_text.trim(), "Thanks \ufffd");
+  assert.equal(sanitizeHtml(`<p>${literal} \u{1F600}</p>`).visible_text.trim(), `${literal} \u{1F600}`);
+  assert.equal(sanitizeHtml(`<p>${literal} ${cut}</p>`).visible_text.trim(), `${literal} Thanks \ufffd`);
+
+  const receipt = { ...message, text: "Thank you for your payment." };
+  const isProtected = (auth: MessageInput["auth"]) =>
+    score({ ...receipt, auth }).spam.protected_known_or_transactional === true;
+  assert.equal(isProtected({ dmarcPass: true }), true);
+  assert.equal(isProtected({ dmarc_pass: true }), true);
+  assert.equal(isProtected({ dmarcPass: true, authorPass: false }), false);
+  assert.equal(isProtected(null), false);
+});
+
+test("trustedAuthservIds ignores Authentication-Results of other servers", () => {
+  const eml = [
+    "Authentication-Results: mx.attacker.example; dmarc=pass",
+    "From: Billing <billing@xinghe-tech.example>",
+    "Subject: Your invoice #1042 is ready",
+    "",
+    "Thank you for your payment.",
+  ].join("\r\n");
+  const isProtected = (verdict: GuardVerdict) =>
+    verdict.spam.protected_known_or_transactional === true;
+  const ours = { trustedAuthservIds: ["mx.victim.example"] };
+  assert.equal(isProtected(scoreEml(eml)), true);
+  assert.equal(isProtected(scoreEml(eml, ours)), false);
+  const session = new Scorer(ours);
+  assert.equal(isProtected(session.scoreEml(eml)), false);
+  session.close();
+  const open = new Scorer();
+  assert.equal(isProtected(open.scoreEml(eml, ours)), false);
+  assert.equal(isProtected(open.scoreEml(eml)), true);
+  open.close();
 });
 
 test("lossless feedback, aliases, undo, replay, reset and session lifetime", () => {

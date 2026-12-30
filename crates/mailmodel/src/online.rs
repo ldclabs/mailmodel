@@ -116,8 +116,12 @@ pub const MAX_VOTES: usize = 1024;
 /// Maximum evicted feedback tags retained so CRDT merges distinguish rolled-off ancestors from concurrent offline votes.
 pub const MAX_ARCHIVED_TAGS: usize = 512;
 
-/// Maximum privacy aliases tracked for unexpected-domain anomaly detection.
+/// Maximum privacy aliases tracked for unexpected-domain anomaly detection. Beyond that, those with the most
+/// approved deliveries stay.
 pub const MAX_TRACKED_ALIASES: usize = 64;
+
+/// Approved deliveries after which an alias is known well enough to notice a stranger.
+const MIN_ALIAS_DELIVERIES: u32 = 2;
 
 /// Maximum historical approved sender domains tracked per privacy alias.
 pub const MAX_DOMAINS_PER_ALIAS: usize = 16;
@@ -244,6 +248,13 @@ pub struct AliasDomainProfile {
     /// `(salted_sender_domain_hash, approved_delivery_count)` pairs (at most [`MAX_DOMAINS_PER_ALIAS`]).
     #[serde(with = "wire::domains")]
     pub domains: Vec<(u64, u16)>,
+}
+
+impl AliasDomainProfile {
+    /// Approved deliveries counted so far.
+    fn deliveries(&self) -> u32 {
+        self.domains.iter().map(|&(_, n)| u32::from(n)).sum()
+    }
 }
 
 /// Result of looking up an email in [`MailGuardStateV1::recent_feedback`].
@@ -490,23 +501,31 @@ impl MailGuardStateV1 {
         let mut weight_sum = 0.0f64;
         let mut matched_features = 0usize;
         let mut telling_features = 0usize;
-        let mut direct_sender_spam = false;
-        let mut direct_sender_ham = false;
+        let counter = |key: u64| {
+            let at = self.features.binary_search_by_key(&key, |f| f.key).ok()?;
+            Some(self.features[at])
+        };
+        // Whether the votes on a sender call it spam. `None` without votes or if they are even.
+        let verdict_on = |key: Option<u64>| {
+            let votes = counter(key?)?;
+            (votes.spam != votes.ham).then_some(votes.spam > votes.ham)
+        };
+        // Votes on the very address outrank those on others at its domain (`marketing@` and `receipts@`).
+        let on_address = verdict_on(sketch.sender_addr_key);
+        let on_domain = verdict_on(sketch.sender_domain_key);
+        let on_sender = on_address.or(on_domain);
+        let direct_sender_spam = on_sender == Some(true);
+        let direct_sender_ham = on_sender == Some(false);
+        let overruled = (on_address.is_some() && on_domain.is_some() && on_address != on_domain)
+            .then_some(sketch.sender_domain_key)
+            .flatten();
 
         for &(key, w) in &sketch.weighted_keys {
-            let Ok(idx) = self.features.binary_search_by_key(&key, |f| f.key) else {
+            let Some(fc) = counter(key) else {
                 continue;
             };
-            let fc = self.features[idx];
-            if fc.ham == 0 && fc.spam == 0 {
+            if (fc.ham == 0 && fc.spam == 0) || Some(key) == overruled {
                 continue;
-            }
-            if Some(key) == sketch.sender_addr_key || Some(key) == sketch.sender_domain_key {
-                if fc.spam > fc.ham {
-                    direct_sender_spam = true;
-                } else if fc.ham > fc.spam {
-                    direct_sender_ham = true;
-                }
             }
             // Relative class rates prevent Laplace baseline inversion under class imbalance
             // (e.g. ham-only features stay negative even when total_ham >> total_spam, and
@@ -577,12 +596,23 @@ impl MailGuardStateV1 {
             return;
         }
 
+        // When full, a new alias takes the place of another that has seen one delivery so far. Those with
+        // more are protected already and stay.
+        if self.alias_profiles.len() >= MAX_TRACKED_ALIASES {
+            let Some(at) = self
+                .alias_profiles
+                .iter()
+                .rposition(|p| p.deliveries() < MIN_ALIAS_DELIVERIES)
+            else {
+                return;
+            };
+            self.alias_profiles.remove(at);
+        }
         self.alias_profiles.push(AliasDomainProfile {
             alias_tag,
             domains: vec![(dom_tag, 1)],
         });
         self.alias_profiles.sort_unstable_by_key(|p| p.alias_tag);
-        self.alias_profiles.truncate(MAX_TRACKED_ALIASES);
     }
 
     /// True if `alias_address` is a dedicated privacy alias (historically receiving >= 2 approved emails
@@ -607,8 +637,7 @@ impl MailGuardStateV1 {
         if profile.domains.is_empty() || profile.domains.len() > 2 {
             return false;
         }
-        let total_deliveries: u32 = profile.domains.iter().map(|(_, c)| u32::from(*c)).sum();
-        if total_deliveries < 2 {
+        if profile.deliveries() < MIN_ALIAS_DELIVERIES {
             return false;
         }
         let dom_tag = salted_hash64(salt, "alias_dom", sender_registrable);
@@ -861,10 +890,12 @@ impl MailGuardStateV1 {
                 self.alias_profiles.push(cloned);
             }
         }
-        self.alias_profiles.sort_by_key(|p| p.alias_tag);
         if self.alias_profiles.len() > MAX_TRACKED_ALIASES {
+            self.alias_profiles
+                .sort_by_key(|p| (std::cmp::Reverse(p.deliveries()), p.alias_tag));
             self.alias_profiles.truncate(MAX_TRACKED_ALIASES);
         }
+        self.alias_profiles.sort_by_key(|p| p.alias_tag);
     }
 
     fn erase_votes(&mut self) {

@@ -84,8 +84,11 @@ verdict = mailmodel.score_eml(
     default_auth="none",  # "none" (default) | "pass" | "fail" when Authentication-Results is absent
     trusted_senders=["mybank.com"],
     known_correspondents=["Bob Lin <bob@acme.example>"],
+    trusted_authserv_ids=["mx.mycompany.example"],  # the name your own receiving server writes
 )
 ```
+
+> **Security note**: Without `trusted_authserv_ids`, the topmost `Authentication-Results` header is believed whoever wrote it, so a sender can forge one unless your server always adds its own above. Name your server to have every other one ignored. The server must also remove incoming headers that carry its own name (RFC 8601, section 5).
 
 ---
 
@@ -162,7 +165,7 @@ taking priority. Only the most recent 256 provide per-message overrides.
 ```python
 {
     "v": 1,
-    "engine_rev": 6,
+    "engine_rev": 8,
     "body_evaluated": True,
     "phishing": {
         "level": "none" | "low" | "medium" | "high",

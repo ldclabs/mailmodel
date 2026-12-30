@@ -66,7 +66,6 @@ fn drop_container_tag(tag: &str) -> Option<&'static str> {
         "svg" => "svg",
         "math" => "math",
         "template" => "template",
-        "head" => "head",
         _ => return None,
     })
 }
@@ -474,9 +473,10 @@ fn is_hidden_style(value: &str) -> bool {
 /// Strictly sanitize an untrusted HTML mail body with an allowlist of tags and attributes.
 ///
 /// - Drops `<script>`, `<style>`, `<iframe>`, `<object>`, `<noscript>`, `<svg>`, `<math>`, `<template>`,
-///   `<head>`, `<title>`, `<textarea>`, `<xmp>`, `<noembed>`, `<noframes>`, `<plaintext>` and their
-///   contents. Strips other tags outside the allowlist, such as `<form>`, `<input>`, `<button>`,
-///   `<embed>`, `<meta>`, `<link>` and `<base>`.
+///   `<title>`, `<textarea>`, `<xmp>`, `<noembed>`, `<noframes>`, `<plaintext>` and their contents.
+///   Strips other tags outside the allowlist, such as `<form>`, `<input>`, `<button>`, `<embed>`,
+///   `<meta>`, `<link>`, `<base>` and `<head>`. The end tag of `<head>` is optional, and what a
+///   browser shows of its contents is part of the body.
 /// - Strips all `on*` event handlers, `style`, `srcdoc`, and `javascript:`/`vbscript:`/`data:` URLs.
 /// - Balances open and closing tags and caps table spans, so that untrusted markup can neither break out
 ///   of its container nor freeze layout.
@@ -649,19 +649,13 @@ fn walk(
         }
         // A nested container can close before the outer hidden subtree ends.
         if let Some(passage) = &mut removed {
-            // HTML5 closes an implicit `<head>` on `<body>`. A `<p>` holds only phrasing
-            // content, so another block or cell, or the end of an element around it, closes it.
-            let implied_end = match passage.tag {
-                "head" => !is_closing && tag_name == "body",
-                "p" => {
-                    allowed_tag_name(&tag_name).is_some()
-                        && !is_phrasing_tag(&tag_name)
-                        && (!is_closing
-                            || (tag_name != "p"
-                                && page.open_tags.iter().any(|&open| open == tag_name)))
-                }
-                _ => false,
-            };
+            // A `<p>` holds only phrasing content, so another block or cell, or the end of an
+            // element around it, closes it.
+            let implied_end = passage.tag == "p"
+                && allowed_tag_name(&tag_name).is_some()
+                && !is_phrasing_tag(&tag_name)
+                && (!is_closing
+                    || (tag_name != "p" && page.open_tags.iter().any(|&open| open == tag_name)));
             if implied_end {
                 removed = None;
             } else {

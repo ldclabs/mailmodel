@@ -53,7 +53,7 @@ await init(new URL("mailmodel/wasm", import.meta.url));
 
 Evaluates structured email fields statelessly. Both `camelCase` and `snake_case` property names are accepted.
 
-> **Security note**: When `senderVerified` and `auth` are omitted, `mailmodel` treats the `From` header as **unverified** (`author_pass = None`), so forged sender headers cannot claim built-in brand trust or transactional exemptions. Pass `senderVerified: true` (or `auth: { dmarc_pass: true, author_pass: true }`) only when your mail server verified aligned DMARC/DKIM/SPF.
+> **Security note**: When `senderVerified` and `auth` are omitted, `mailmodel` treats the `From` header as **unverified** (`author_pass = None`), so forged sender headers cannot claim built-in brand trust or transactional exemptions. Pass `senderVerified: true` (or `auth: { dmarcPass: true }`) only when your mail server verified aligned DMARC/DKIM/SPF.
 
 ```ts
 import { hasPhishingWarning, score } from "mailmodel";
@@ -126,8 +126,11 @@ const verdict = scoreEml(raw, {
   defaultAuth: "none", // "none" (default) | "pass" | "fail" when Authentication-Results is absent
   trustedSenders: ["mybank.com"],
   knownCorrespondents: ["Bob Lin <bob@acme.example>"],
+  trustedAuthservIds: ["mx.mycompany.example"], // the name your own receiving server writes
 });
 ```
+
+> **Security note**: Without `trustedAuthservIds`, the topmost `Authentication-Results` header is believed whoever wrote it, so a sender can forge one unless your server always adds its own above. Name your server to have every other one ignored. The server must also remove incoming headers that carry its own name (RFC 8601, section 5).
 
 ---
 

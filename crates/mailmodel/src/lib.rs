@@ -26,8 +26,8 @@ pub mod types;
 pub use eml::{
     AssumedAuth, EmlOptions, ParsedEml, SampleLabel, SampleVerdict, changes,
     classify_category_eml_with_context, each_message, extract_takeout_category_label,
-    extract_transport_auth, is_suspicious_helo, parse_eml, receiving_hop_reputation, score_eml,
-    score_eml_with_context,
+    extract_transport_auth, is_suspicious_helo, parse_eml, parse_eml_with_context,
+    receiving_hop_reputation, score_eml, score_eml_with_context,
 };
 pub use identity::person_key;
 pub use online::{

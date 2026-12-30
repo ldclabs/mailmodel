@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 pub const VERDICT_VERSION: u8 = 1;
 
 /// Monotonic revision of the deterministic rule & statistical policy engine.
-pub const ENGINE_REV: u16 = 7;
+pub const ENGINE_REV: u16 = 8;
 
 /// Origin transport class of a message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,37 +31,71 @@ pub enum MessageSource {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportAuth {
     /// Transport channel that delivered the message.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::sdk::null_default")]
     pub source: MessageSource,
     /// Strict DMARC alignment result computed by the receiving MX (`None` when absent or internal).
-    #[serde(default)]
+    /// `Some(true)` alone proves the author domain: DMARC passes only for the domain in `From`.
+    #[serde(default, alias = "dmarcPass")]
     pub dmarc_pass: Option<bool>,
-    /// Author domain authentication (`dmarc_pass` or `dmarc=none` with aligned DKIM/SPF).
-    #[serde(default)]
+    /// Author domain authentication (`dmarc_pass` or `dmarc=none` with aligned DKIM/SPF). `Some(false)`
+    /// overrides a passing `dmarc_pass`.
+    #[serde(default, alias = "authorPass")]
     pub author_pass: Option<bool>,
     /// Cryptographic message signature verification status (for `InternalAuthenticated` / `EndToEndSigned`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "cryptoSignatureVerified"
+    )]
     pub crypto_signature_verified: bool,
     /// Outer RFC 5322 `From` differs from signed inner envelope `From`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "outerFromMismatch"
+    )]
     pub outer_from_mismatch: bool,
     /// Surreptitious re-encryption or unauthorized forwarding detected.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "resealedForward"
+    )]
     pub resealed_forward: bool,
     /// Optional real-time IP DNSBL hit count reported by the receiving MX (0 when absent).
-    #[serde(default, alias = "dnsbl_hits")]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "mxDnsblHits",
+        alias = "dnsbl_hits",
+        alias = "dnsblHits"
+    )]
     pub mx_dnsbl_hits: u8,
     /// Optional real-time domain/URI blocklist (DBL/SURBL) hit count reported by the receiving MX.
-    #[serde(default, alias = "uri_dnsbl_hits")]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "mxUriDnsblHits",
+        alias = "uri_dnsbl_hits",
+        alias = "uriDnsblHits"
+    )]
     pub mx_uri_dnsbl_hits: u8,
     /// Optional sender or primary link domain age in days (`< 14` = newly registered domain).
-    #[serde(default)]
+    #[serde(default, alias = "domainAgeDays")]
     pub domain_age_days: Option<u16>,
     /// True when the receiving MX observed missing/unverified reverse DNS (`PTR`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "ptrMissing"
+    )]
     pub ptr_missing: bool,
     /// True when the sending MTA greeted with an IP literal, `localhost`, or single-label `HELO`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sdk::null_default",
+        alias = "heloSuspect"
+    )]
     pub helo_suspect: bool,
 }
 
@@ -74,11 +108,15 @@ impl TransportAuth {
                     && !self.outer_from_mismatch
                     && !self.resealed_forward
             }
-            MessageSource::SmtpInbound => {
-                self.author_pass == Some(true) && self.dmarc_pass != Some(false)
-            }
+            MessageSource::SmtpInbound => self.passes_author_checks(),
             MessageSource::LegacyArchive => true,
         }
+    }
+
+    /// True if the receiving server found the author domain genuine, and nothing it reports denies that.
+    pub(crate) fn passes_author_checks(&self) -> bool {
+        let results = [self.dmarc_pass, self.author_pass];
+        results.contains(&Some(true)) && !results.contains(&Some(false))
     }
 }
 
