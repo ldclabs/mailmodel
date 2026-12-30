@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  ENGINE_REV,
+  OnlineLearner,
+  VERDICT_VERSION,
+  engineVersion,
+  hasPhishingWarning,
+  sanitizeHtml,
+  score,
+  scoreEml,
+  type GuardReason,
+  type GuardReasonCode,
+  type GuardVerdict,
+} from "./index.js";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES = path.resolve(HERE, "../../../tests/fixtures");
+
+const DOMAIN_REASON_CODES = new Set<GuardReasonCode>([
+  "link_text_mismatch",
+  "link_ip_address",
+  "link_punycode",
+  "link_shortener_to_login",
+  "link_free_host_login",
+  "link_stored_page",
+  "link_resembles_target",
+  "lookalike_correspondent_domain",
+  "link_carries_reader_address",
+  "reply_to_unrelated_freemail",
+  "mx_blocklist_hit",
+  "newly_registered_domain",
+]);
+
+function redactSampleVerdict(file: string, label: string, verdict: GuardVerdict) {
+  const reasons: GuardReason[] = [...(verdict.phishing.reasons ?? [])];
+  for (const r of verdict.spam.reasons ?? []) {
+    if (!reasons.some((x) => JSON.stringify(x) === JSON.stringify(r))) {
+      reasons.push(r);
+    }
+  }
+  const cleanReasons = reasons.map((r) => {
+    if (!DOMAIN_REASON_CODES.has(r.code) || !r.params?.length) {
+      return { code: r.code };
+    }
+    return { code: r.code, params: r.params };
+  });
+  return {
+    file,
+    label,
+    level: verdict.phishing.level,
+    score: verdict.phishing.score,
+    flagged: verdict.spam.flagged,
+    reasons: cleanReasons,
+  };
+}
+
+function loadSentCorrespondents(sentDir: string): string[] {
+  const out: string[] = [];
+  for (const name of fs.readdirSync(sentDir).sort()) {
+    if (name.startsWith(".")) continue;
+    const raw = fs.readFileSync(path.join(sentDir, name), "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) break;
+      const m = line.match(/^(?:To|Cc):\s*(.+)$/i);
+      if (m) {
+        for (const item of m[1].split(",")) {
+          if (item.trim()) out.push(item.trim());
+        }
+      }
+    }
+  }
+  return out;
+}
+
+test("engine version matches expected constants", () => {
+  assert.deepEqual(engineVersion(), {
+    verdictVersion: VERDICT_VERSION,
+    engineRev: ENGINE_REV,
+  });
+});
+
+test("structured score catches phishing and folds spam while protecting verified receipts", () => {
+  const phish = score({
+    subject: "Urgent: verify your account",
+    fromAddr: "PayPal Support <help@quick-panel.top>",
+    html: '<a href="http://198.51.100.7/login">https://www.paypal.com/signin</a>',
+  });
+  assert.equal(phish.phishing.level, "high");
+  assert.equal(hasPhishingWarning(phish), true);
+
+  const spam = score({
+    subject: "200 free spins waiting",
+    from: "Lucky Spin <bonus@spin-club.example>",
+    html: '<p>Deposit $10 and get a 500% casino bonus plus 200 free spins!</p><p><a href="https://spin-club.example/go">PLAY NOW</a></p>',
+    senderVerified: true,
+  });
+  assert.equal(spam.spam.flagged, true);
+
+  const receipt = score({
+    subject: "Your invoice #1042 is ready",
+    from: "Billing <billing@xinghe-tech.example>",
+    html: '<p>Thank you for your payment of $29.00.</p><p><a href="https://xinghe-tech.example/invoices/1042">Download PDF receipt</a></p>',
+    senderVerified: true,
+  });
+  assert.equal(receipt.phishing.level, "none");
+  assert.equal(receipt.spam.flagged, false);
+  assert.equal(receipt.spam.protected_known_or_transactional, true);
+});
+
+test("sanitizeHtml strips scripts and extracts visible text", () => {
+  const res = sanitizeHtml(
+    '<div onclick="evil()"><span style="display:none">hidden preview</span><p>Hello <a href="https://example.org">world</a></p><img src="https://tracker.example/px.gif"></div>',
+    false
+  );
+  assert.equal(res.html.includes("onclick"), false);
+  assert.equal(res.html.includes("hidden preview"), false);
+  assert.equal(res.blocked_remote_images, 1);
+  assert.match(res.visible_text, /Hello/);
+});
+
+test("OnlineLearner learns user feedback and merges CRDT state commutatively", () => {
+  const a = new OnlineLearner({ seed: "test-mailbox" });
+  const b = new OnlineLearner({ seed: "test-mailbox" });
+  const offer = {
+    subject: "SEO guest post backlinks",
+    from: "Promo <sales@rank-booster.example>",
+    text: "We place guest posts and raise your domain rating. Reply for a price list.",
+  };
+
+  a.feedback("m1", "not_spam", offer);
+  assert.equal(a.score(offer, "m2").spam.flagged, false);
+
+  b.feedback("m3", "spam", {
+    subject: "Cheap pills",
+    from: "Meds <deals@bad-meds.example>",
+    text: "Cheap Viagra without prescription discreet shipping.",
+  });
+
+  const stateA = structuredClone(a.getState()!);
+  const stateB = structuredClone(b.getState()!);
+  a.merge(stateB);
+  b.merge(stateA);
+  assert.deepEqual(a.getState(), b.getState());
+});
+
+test("all 76 .eml fixtures match verdicts.jsonl byte-for-byte in TypeScript WASM", () => {
+  const correspondents = loadSentCorrespondents(path.join(FIXTURES, "sent"));
+  const expectedLines = fs
+    .readFileSync(path.join(FIXTURES, "verdicts.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+
+  const actual: unknown[] = [];
+  for (const label of ["ham", "spam", "phish"] as const) {
+    const dir = path.join(FIXTURES, label);
+    for (const file of fs.readdirSync(dir).sort()) {
+      if (!file.endsWith(".eml")) continue;
+      const raw = fs.readFileSync(path.join(dir, file));
+      const verdict = scoreEml(raw, {
+        defaultAuth: "pass",
+        knownCorrespondents: correspondents,
+      });
+      actual.push(redactSampleVerdict(file, label, verdict));
+    }
+  }
+
+  assert.equal(actual.length, 76);
+  assert.deepEqual(actual, expectedLines);
+});

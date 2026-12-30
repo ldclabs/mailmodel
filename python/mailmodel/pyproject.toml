@@ -1,0 +1,26 @@
+[project]
+name = "mailmodel"
+version = "0.1.0"
+description = "Compact statistical and heuristic email spam, phishing, BEC lookalike, and HTML sanitization model"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [{ name = "LDCLabs" }]
+keywords = ["email", "spam", "phishing", "bec", "mime", "eml", "sanitizer"]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[project.urls]
+Repository = "https://github.com/ldclabs/mailmodel"
+
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mailmodel = ["py.typed", "_native/*"]

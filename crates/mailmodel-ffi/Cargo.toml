@@ -1,0 +1,18 @@
+[package]
+name = "mailmodel-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Universal C-ABI and WebAssembly FFI bindings for mailmodel (TypeScript & Python)"
+publish = false
+
+[lib]
+name = "mailmodel"
+crate-type = ["cdylib"]
+
+[dependencies]
+mailmodel = { path = "../mailmodel", features = ["eml"] }
+serde.workspace = true
+serde_json.workspace = true

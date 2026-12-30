@@ -1,0 +1,43 @@
+{
+  "name": "mailmodel",
+  "version": "0.1.0",
+  "description": "Compact statistical and heuristic email spam, phishing, BEC lookalike, and HTML sanitization model (WebAssembly)",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ldclabs/mailmodel.git",
+    "directory": "packages/mailmodel"
+  },
+  "keywords": [
+    "email",
+    "spam",
+    "phishing",
+    "bec",
+    "mime",
+    "eml",
+    "sanitizer",
+    "wasm"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm": "./dist/mailmodel.wasm"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node ../../scripts/build_wasm.mjs && tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "node --import tsx --test src/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3"
+  }
+}

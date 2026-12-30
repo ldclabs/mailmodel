@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sys
+import unittest
+from typing import Any
+
+HERE = pathlib.Path(__file__).resolve().parent
+SRC = HERE.parent / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import mailmodel  # noqa: E402
+
+FIXTURES = HERE.parents[2] / "tests" / "fixtures"
+
+DOMAIN_REASON_CODES = {
+    "link_text_mismatch",
+    "link_ip_address",
+    "link_punycode",
+    "link_shortener_to_login",
+    "link_free_host_login",
+    "link_stored_page",
+    "link_resembles_target",
+    "lookalike_correspondent_domain",
+    "link_carries_reader_address",
+    "reply_to_unrelated_freemail",
+    "mx_blocklist_hit",
+    "newly_registered_domain",
+}
+
+
+def _redact_sample_verdict(file: str, label: str, verdict: dict[str, Any]) -> dict[str, Any]:
+    reasons = list(verdict.get("phishing", {}).get("reasons", []))
+    for r in verdict.get("spam", {}).get("reasons", []):
+        if r not in reasons:
+            reasons.append(r)
+    clean_reasons = []
+    for r in reasons:
+        code = r["code"]
+        params = r.get("params") or []
+        if code in DOMAIN_REASON_CODES and params:
+            clean_reasons.append({"code": code, "params": params})
+        else:
+            clean_reasons.append({"code": code})
+    return {
+        "file": file,
+        "label": label,
+        "level": verdict["phishing"]["level"],
+        "score": verdict["phishing"]["score"],
+        "flagged": verdict["spam"]["flagged"],
+        "reasons": clean_reasons,
+    }
+
+
+def _load_sent_correspondents(sent_dir: pathlib.Path) -> list[str]:
+    out: list[str] = []
+    for p in sorted(sent_dir.iterdir()):
+        if p.name.startswith("."):
+            continue
+        for line in p.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                break
+            m = re.match(r"^(?:To|Cc):\s*(.+)$", line, flags=re.IGNORECASE)
+            if m:
+                out.extend(item.strip() for item in m.group(1).split(",") if item.strip())
+    return out
+
+
+class MailModelTests(unittest.TestCase):
+    def test_engine_version(self) -> None:
+        self.assertEqual(
+            mailmodel.engine_version(),
+            (mailmodel.VERDICT_VERSION, mailmodel.ENGINE_REV),
+        )
+
+    def test_structured_phishing_spam_and_transactional_guardrail(self) -> None:
+        phish = mailmodel.score(
+            subject="Urgent: verify your account",
+            from_="PayPal Support <help@quick-panel.top>",
+            html='<a href="http://198.51.100.7/login">https://www.paypal.com/signin</a>',
+        )
+        self.assertEqual(phish["phishing"]["level"], "high")
+        self.assertTrue(mailmodel.has_phishing_warning(phish))
+
+        spam = mailmodel.score(
+            {
+                "subject": "200 free spins waiting",
+                "from": "Lucky Spin <bonus@spin-club.example>",
+                "html": '<p>Deposit $10 and get a 500% casino bonus plus 200 free spins!</p><p><a href="https://spin-club.example/go">PLAY NOW</a></p>',
+                "sender_verified": True,
+            }
+        )
+        self.assertTrue(spam["spam"]["flagged"])
+
+        receipt = mailmodel.score(
+            {
+                "subject": "Your invoice #1042 is ready",
+                "from": "Billing <billing@xinghe-tech.example>",
+                "html": '<p>Thank you for your payment of $29.00.</p><p><a href="https://xinghe-tech.example/invoices/1042">Download PDF receipt</a></p>',
+                "sender_verified": True,
+            }
+        )
+        self.assertEqual(receipt["phishing"]["level"], "none")
+        self.assertFalse(receipt["spam"]["flagged"])
+        self.assertTrue(receipt["spam"].get("protected_known_or_transactional"))
+
+    def test_html_sanitizer(self) -> None:
+        res = mailmodel.sanitize_html(
+            '<div onclick="evil()"><span style="display:none">hidden</span><p>Visible copy</p><img src="https://img.example/p.png"></div>',
+            allow_remote_images=False,
+        )
+        self.assertNotIn("onclick", res["html"])
+        self.assertNotIn("hidden", res["html"])
+        self.assertEqual(res["blocked_remote_images"], 1)
+        self.assertIn("Visible copy", res["visible_text"])
+
+    def test_online_learner_crdt_commutativity(self) -> None:
+        a = mailmodel.OnlineLearner(seed="py-mailbox")
+        b = mailmodel.OnlineLearner(seed="py-mailbox")
+        offer = {
+            "subject": "SEO guest post backlinks",
+            "from": "Promo <sales@rank-booster.example>",
+            "text": "We place guest posts and raise your domain rating. Reply for a price list.",
+        }
+        a.feedback("m1", "not_spam", offer)
+        self.assertFalse(a.score(offer, message_id="m2")["spam"]["flagged"])
+
+        b.feedback(
+            "m3",
+            "spam",
+            {
+                "subject": "Cheap pills",
+                "from": "Meds <deals@bad-meds.example>",
+                "text": "Cheap Viagra without prescription discreet shipping.",
+            },
+        )
+        sa = a.to_dict()
+        sb = b.to_dict()
+        assert sa is not None and sb is not None
+        a.merge(sb)
+        b.merge(sa)
+        self.assertEqual(a.to_dict(), b.to_dict())
+
+    def test_all_76_eml_fixtures_match_verdicts_jsonl(self) -> None:
+        correspondents = _load_sent_correspondents(FIXTURES / "sent")
+        expected = [
+            json.loads(line)
+            for line in (FIXTURES / "verdicts.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        actual = []
+        for label in ("ham", "spam", "phish"):
+            folder = FIXTURES / label
+            for eml_file in sorted(folder.glob("*.eml")):
+                verdict = mailmodel.score_eml(
+                    eml_file.read_bytes(),
+                    default_auth="pass",
+                    known_correspondents=correspondents,
+                )
+                actual.append(_redact_sample_verdict(eml_file.name, label, verdict))
+
+        self.assertEqual(len(actual), 76)
+        self.assertEqual(actual, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

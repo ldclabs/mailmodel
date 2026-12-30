@@ -1,0 +1,43 @@
+[workspace]
+members = [
+  "crates/mailmodel",
+  "crates/mailmodel-ffi",
+  "crates/mailmodel-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/ldclabs/mailmodel"
+rust-version = "1.88"
+
+[workspace.dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+idna = "1.1"
+mail-parser = { version = "1.1", features = ["full_encoding"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+zeroize = { version = "1", features = ["derive"] }
+
+[profile.dev.package]
+icu_normalizer = { opt-level = 2 }
+idna = { opt-level = 2 }
+mail-parser = { opt-level = 2 }
+sha2 = { opt-level = 2 }
+
+[profile.release]
+debug = false
+lto = true
+strip = true
+opt-level = "s"
+codegen-units = 1
+
+[profile.fast]
+inherits = "release"
+lto = false
+strip = false
+opt-level = 3
+codegen-units = 16

@@ -1,0 +1,17 @@
+[package]
+name = "mailmodel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "CLI for scoring messages, running benchmarks, and training mailmodel DMG3 weights"
+publish = false
+
+[[bin]]
+name = "mailmodel"
+path = "src/main.rs"
+
+[dependencies]
+mailmodel = { path = "../mailmodel", features = ["eml"] }
+serde_json.workspace = true
