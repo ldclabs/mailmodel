@@ -1,20 +1,21 @@
 //! Policy fusion engine combining Track 1 deterministic phishing rules, the Domain-Self-Consistent
 //! Transactional Guardrail, Correspondent trust, L3 edge reputation, and CRDT online learning.
 
-use crate::category::evaluate_category;
-use crate::html::{HtmlFacts, read_html};
+use crate::category;
+use crate::html::{HtmlFacts, extract_facts};
 use crate::links::{
     ParsedSender, is_builtin_dmarc_trusted, is_cheap_promo_gtld, is_freemail_domain,
     is_high_abuse_gtld, normalize_email_address, parse_sender,
 };
 use crate::online::{MailGuardStateV1, OwnerScore, SketchFeatures, build_sketch_features};
 use crate::prior::{
-    extend_display_name_slots_ignoring, reads_like_self_consistent_spam, reads_like_spam_full,
+    extend_display_name_slots_ignoring, fold_margin, reads_like_self_consistent_spam,
+    spam_scores_full,
 };
 use crate::rules::{LinkSummary, evaluate_phishing_rules, summarize_links};
 use crate::skeleton::{is_bait_domain, primary_domain_label};
 use crate::text::{
-    TextFacts, analyze_text_ignoring, count_homograph_words, disguised_word,
+    TextFacts, analyze_for_scoring, count_homograph_words, disguised_word,
     extract_display_name_words, normalize,
 };
 use crate::types::{
@@ -23,7 +24,7 @@ use crate::types::{
     VERDICT_VERSION,
 };
 
-/// Bit indices of the 32 document-level dense calibration features in `DMG4`.
+/// Bit indices of the 32 document-level dense calibration features in `DMG5`.
 pub const DENSE_ABUSE_GTLD: u32 = 1 << 0;
 pub const DENSE_PROMO_GTLD: u32 = 1 << 1;
 pub const DENSE_LINK_ABUSE_OR_PROMO_GTLD: u32 = 1 << 2;
@@ -91,18 +92,35 @@ pub fn extract_message_ignoring(
     msg: &GuardMessage<'_>,
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) -> ExtractedMessage {
+    extract(msg, ignore, true, None)
+}
+
+fn extract(
+    msg: &GuardMessage<'_>,
+    ignore: Option<&dyn Fn(&str) -> bool>,
+    online: bool,
+    category: Option<(&dyn CorrespondentOracle, &mut CategoryAssessment)>,
+) -> ExtractedMessage {
     let sender = parse_sender(msg.from);
     // An image that the reader blocks or cannot find still leaves its description on screen.
-    let html = msg
-        .raw_html
-        .map(|html| read_html(html, || true, |_| None).facts);
+    let html = msg.raw_html.map(extract_facts);
     let visible_body = visible_body(html.as_ref(), msg.text);
 
     let own_address = msg
         .rcpt_to
         .and_then(normalize_email_address)
         .unwrap_or_default();
-    let mut text = analyze_text_ignoring(msg.subject, &visible_body, &own_address, ignore);
+    let mut slots = Vec::new();
+    let mut text = analyze_for_scoring(
+        msg.subject,
+        &visible_body,
+        &own_address,
+        ignore,
+        online,
+        category
+            .as_ref()
+            .map(|_| (sender.local.as_str(), &mut slots)),
+    );
     let sender_name = normalize(&sender.display_name);
     text.mixed_script_words = text
         .mixed_script_words
@@ -120,6 +138,18 @@ pub fn extract_message_ignoring(
         html.as_ref(),
         &text,
     );
+    if let Some((oracle, out)) = category {
+        let base = category::base_scores(
+            msg,
+            &sender,
+            html.as_ref(),
+            &links,
+            &text,
+            &visible_body,
+            oracle,
+        );
+        *out = category::combine(msg, base, &slots);
+    }
     let dense_mask = compute_dense_mask(msg, &sender, html.as_ref(), &links, &text, &visible_body);
 
     ExtractedMessage {
@@ -131,7 +161,7 @@ pub fn extract_message_ignoring(
     }
 }
 
-/// Build the 32-bit document-level dense structural mask for `DMG4`.
+/// Build the 32-bit document-level dense structural mask for `DMG5`.
 fn compute_dense_mask(
     msg: &GuardMessage<'_>,
     sender: &ParsedSender,
@@ -294,7 +324,7 @@ fn has_affiliate_query_url(html: Option<&HtmlFacts>, text: &TextFacts) -> bool {
 }
 
 fn has_unsubscribe_prose(body: &str) -> bool {
-    let lower = body.to_lowercase();
+    let lower = body.to_ascii_lowercase();
     lower.contains("unsubscribe")
         || lower.contains("opt-out")
         || lower.contains("opt out")
@@ -457,6 +487,17 @@ pub fn evaluate(
     online_state: Option<(&MailGuardStateV1, &[u8; 16])>,
     email_id: Option<&str>,
 ) -> GuardVerdict {
+    evaluate_observing(msg, oracle, online_state, email_id, |_| {})
+}
+
+/// Allow local evaluation to inspect the features without a second parsing or text pass.
+pub fn evaluate_observing(
+    msg: &GuardMessage<'_>,
+    oracle: &dyn CorrespondentOracle,
+    online_state: Option<(&MailGuardStateV1, &[u8; 16])>,
+    email_id: Option<&str>,
+    observe: impl FnOnce(&ExtractedMessage),
+) -> GuardVerdict {
     let reset_epoch = online_state.map_or(0, |(state, _)| state.reset_epoch);
     if msg.auth.source == MessageSource::LegacyArchive {
         return GuardVerdict {
@@ -471,7 +512,14 @@ pub fn evaluate(
         };
     }
 
-    let extracted = extract_message(msg);
+    let mut category = CategoryAssessment::default();
+    let extracted = extract(
+        msg,
+        None,
+        online_state.is_some(),
+        Some((oracle, &mut category)),
+    );
+    observe(&extracted);
     let alias_unexpected = match (online_state, msg.rcpt_to) {
         (Some((state, salt)), Some(rcpt)) => {
             state.is_unexpected_alias_domain(salt, rcpt, &extracted.sender.registrable)
@@ -505,18 +553,6 @@ pub fn evaluate(
         user_verdict,
     );
 
-    // Track 3: Six-way Gmail-style inbox category classification.
-    let vis_body = visible_body(extracted.html.as_ref(), msg.text);
-    let category = evaluate_category(
-        msg,
-        &extracted.sender,
-        extracted.html.as_ref(),
-        &extracted.links,
-        &extracted.text,
-        &vis_body,
-        oracle,
-    );
-
     GuardVerdict {
         v: VERDICT_VERSION,
         engine_rev: ENGINE_REV,
@@ -526,6 +562,41 @@ pub fn evaluate(
         spam,
         category,
         user_verdict: user_verdict.filter(|label| *label != FeedbackLabel::Allowed),
+    }
+}
+
+/// Evidence from the static model, independent of trust, rules and user feedback.
+/// A nonnegative margin is a candidate fold, not a final policy decision.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WordingEvidence {
+    pub general: f32,
+    pub bulk: f32,
+    pub bulk_mail: bool,
+    pub margin: f32,
+}
+
+pub fn wording_evidence(msg: &GuardMessage<'_>, extracted: &ExtractedMessage) -> WordingEvidence {
+    let sender = &extracted.sender;
+    let bulk = msg.has_list_headers || extracted.links.unique_domains.len() > 1;
+    // A contact form or service notice can sound like an offer. Keep the usual
+    // threshold for link-free mail unless the sender is a public mailbox or diverts off-platform.
+    let has_images = extracted.html.as_ref().is_some_and(|h| h.images > 0)
+        || msg.attachments.iter().any(|a| a.is_inline_cid);
+    let direct = !has_images
+        && (!extracted.links.unique_domains.is_empty()
+            || is_freemail_domain(&sender.registrable)
+            || extracted.text.off_platform_contact);
+    let nrd = msg.auth.domain_age_days.is_some_and(|d| d < 14);
+    let (general, bulk_score) = spam_scores_full(
+        &extracted.text.word_slots,
+        &extracted.text.body_unigram_seq,
+        extracted.dense_mask,
+    );
+    WordingEvidence {
+        general,
+        bulk: bulk_score,
+        bulk_mail: bulk,
+        margin: fold_margin(general, bulk_score, extracted.dense_mask, bulk, direct, nrd),
     }
 }
 
@@ -666,7 +737,7 @@ fn evaluate_spam_track(
 
     let bps = online_score.map_or(0, |s| s.bps);
 
-    // 7. Edge blocklist hits, evasion signals, and the `DMG3` statistical model (unless overridden by owner votes).
+    // 7. Edge blocklist hits, evasion signals, and the `DMG5` statistical model (unless overridden by owner votes).
     let blocklisted = (msg.auth.mx_dnsbl_hits >= 2 || msg.auth.mx_uri_dnsbl_hits >= 1)
         .then(|| GuardReason::new(GuardReasonCode::MxBlocklistHit, [] as [&str; 0]));
     let evasion = blocklisted.or_else(|| {
@@ -690,26 +761,8 @@ fn evaluate_spam_track(
                 [] as [&str; 0],
             ));
         }
-        let bulk = msg.has_list_headers || extracted.links.unique_domains.len() > 1;
-        // A contact form or service notice can sound like an offer. Keep the usual
-        // threshold for link-free mail unless the sender is a public mailbox or diverts off-platform.
-        let has_images = extracted.html.as_ref().is_some_and(|h| h.images > 0)
-            || msg.attachments.iter().any(|a| a.is_inline_cid);
-        let direct = !has_images
-            && (!extracted.links.unique_domains.is_empty()
-                || is_freemail_domain(&sender.registrable)
-                || extracted.text.off_platform_contact);
-        let nrd = msg.auth.domain_age_days.is_some_and(|d| d < 14);
-        (msg.body_present
-            && reads_like_spam_full(
-                &extracted.text.word_slots,
-                &extracted.text.body_unigram_seq,
-                extracted.dense_mask,
-                bulk,
-                direct,
-                nrd,
-            ))
-        .then(|| GuardReason::new(GuardReasonCode::SpamWording, [] as [&str; 0]))
+        (msg.body_present && wording_evidence(msg, extracted).margin >= 0.0)
+            .then(|| GuardReason::new(GuardReasonCode::SpamWording, [] as [&str; 0]))
     });
     if let Some(reason) = reason
         && !online_score.is_some_and(|s| s.wanted)

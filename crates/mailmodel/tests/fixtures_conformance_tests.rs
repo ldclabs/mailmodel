@@ -29,6 +29,14 @@ fn fixtures_keep_their_exact_verdicts() {
     ] {
         each_message(&folder.join(name), &mut |file, raw| {
             let v = score_eml_with_context(raw, AssumedAuth::Pass, &trust, None, None);
+            let category =
+                mail_model::classify_category_eml_with_context(raw, AssumedAuth::Pass, &trust);
+            assert_eq!(category, v.category, "{file}");
+            let parsed = mail_model::parse_eml(raw, AssumedAuth::Pass);
+            let owned = parsed
+                .message
+                .with_guard_message(|m| mail_model::evaluate(m, &trust, None, None));
+            assert_eq!(v, owned, "borrowed MIME path differs for {file}");
             verdicts.push(SampleVerdict::new(file.to_owned(), label, v));
         })
         .unwrap();
@@ -48,6 +56,7 @@ fn fixtures_keep_their_exact_verdicts() {
     let changed = changes(&kept, &verdicts);
     assert!(changed.is_empty(), "{changed:#?}");
     assert_eq!(verdicts.len(), 76);
+    assert_eq!(kept, verdicts);
 }
 
 #[test]
@@ -118,4 +127,92 @@ fn authentication_results_parser_handles_comments_quotes_and_split_milters() {
         "Authentication-Results: mx.a.example; dkim=fail reason=\"bad; dkim=pass header.d=c.example\" header.d=other.example; dmarc=none",
     );
     assert_eq!(quoted_reason.author_pass, Some(false));
+}
+
+#[test]
+fn default_eml_handles_empty_input_lists_and_attachments() {
+    use mail_model::{parse_eml, score_eml};
+    assert!(!score_eml(b"", &Default::default()).body_evaluated);
+    for (header, expected) in [
+        ("Precedence: list", true),
+        ("List-Post: <https://lists.example.org/post>", true),
+        ("List-Post: NO", false),
+        (
+            "List-Post: NO (posting disabled)\r\nPrecedence: list",
+            false,
+        ),
+    ] {
+        let eml = format!("From: news@example.org\r\n{header}\r\n\r\nWeekly agenda");
+        assert_eq!(
+            parse_eml(eml.as_bytes(), AssumedAuth::None)
+                .message
+                .has_list_post,
+            expected
+        );
+    }
+    let eml = b"From: news@example.org\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=report.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJDRA==\r\n";
+    assert_eq!(
+        parse_eml(eml, AssumedAuth::None).message.attachments[0].size,
+        4
+    );
+}
+
+#[test]
+fn default_auth_ham_is_clean_even_without_contacts() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ham");
+    if !folder.exists() {
+        return;
+    }
+    each_message(&folder, &mut |file, raw| {
+        let v = mail_model::score_eml(raw, &Default::default());
+        assert!(
+            !v.has_phishing_warning() && !v.spam.flagged,
+            "{file}: {v:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn newsletter_downgrade_never_grants_trust_or_hides_sensitive_claims() {
+    let msg = MessageInput {
+        from: "news@weekly.example".into(),
+        has_list_unsubscribe: true,
+        text: "Read the issue at https://weekly.example/42".into(),
+        html: Some(
+            concat!(
+                "<a href='https://counter.example/a'>https://weekly.example/42</a>",
+                "<a href='https://counter.example/b'>https://events.example/next</a>",
+                "<a href='https://counter.example/c'>https://club.example/meet</a>",
+            )
+            .into(),
+        ),
+        ..Default::default()
+    };
+    let v = score(&msg);
+    assert!(!v.spam.protected_known_or_transactional);
+    assert_eq!(v.phishing.level, RiskLevel::Low);
+    let login = MessageInput {
+        html: msg.html.as_ref().map(|h| h.replace("/meet", "/login")),
+        ..msg.clone()
+    };
+    assert!(score(&login).has_phishing_warning());
+    let only_html = MessageInput {
+        text: String::new(),
+        ..msg
+    };
+    assert!(score(&only_html).has_phishing_warning());
+}
+
+#[test]
+fn public_mailbox_domain_is_never_a_contact_wildcard() {
+    use mail_model::CorrespondentOracle;
+    let mut ctx = TrustContext::new();
+    ctx.add_trusted_sender("gmail.com");
+    assert!(!ctx.is_trusted_contact("unknown@gmail.com"));
+    ctx.add_trusted_sender("person@gmail.com");
+    assert!(ctx.is_trusted_contact("person@gmail.com"));
+    ctx.add_trusted_sender("partner.example");
+    assert!(ctx.is_trusted_contact("person@news.partner.example"));
+    assert!(!ctx.is_trusted_contact("person@otherpartner.example"));
 }

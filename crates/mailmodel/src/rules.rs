@@ -83,6 +83,25 @@ pub struct LinkSummary {
     pub has_b64_or_php_tracker: bool,
 }
 
+pub(crate) fn distinct_links<'a>(
+    html: Option<&'a HtmlFacts>,
+    text: &'a TextFacts,
+) -> impl Iterator<Item = (&'a str, ParsedUrl, std::borrow::Cow<'a, str>)> {
+    let mut seen = HashSet::new();
+    html.into_iter()
+        .flat_map(|h| {
+            h.anchors
+                .iter()
+                .map(|a| &a.href)
+                .chain(&h.form_actions)
+                .chain(&h.meta_refresh_urls)
+        })
+        .chain(&text.text_urls)
+        .map(String::as_str)
+        .filter(move |&url| seen.insert(url))
+        .filter_map(|url| link_destination(url).map(|(link, dest)| (url, link, dest)))
+}
+
 /// Collect and cross-check all hyperlinks in a message against the sender identity. `own_address` is the
 /// reader's, or empty.
 pub fn summarize_links(
@@ -107,24 +126,9 @@ pub fn summarize_links(
         ..LinkSummary::default()
     };
 
-    let submitted = html
-        .into_iter()
-        .flat_map(|html| html.form_actions.iter().chain(&html.meta_refresh_urls));
-    let mut seen = HashSet::new();
     let mut domains = HashSet::new();
     let sender_look = DomainLook::new(&sender.registrable);
-    for url in anchors
-        .iter()
-        .map(|anchor| &anchor.href)
-        .chain(submitted)
-        .chain(&text.text_urls)
-    {
-        if !seen.insert(url.as_str()) {
-            continue;
-        }
-        let Some((link, destination)) = link_destination(url) else {
-            continue;
-        };
+    for (url, link, destination) in distinct_links(html, text) {
         out.total_links += 1;
         let own = same_owner(&link.registrable, &sender.registrable);
         let low_url = url.to_ascii_lowercase();
@@ -161,7 +165,7 @@ pub fn summarize_links(
                 .get_or_insert_with(|| link.host.clone());
         }
         if carries_address(&destination, own_address)
-            || (destination != *url && carries_address(url, own_address))
+            || (destination != url && carries_address(url, own_address))
         {
             out.first_addressed_host
                 .get_or_insert_with(|| link.registrable.clone());
@@ -357,6 +361,67 @@ fn same_owner(a: &str, b: &str) -> bool {
             .any(|domains| domains.contains(&a) && domains.contains(&b))
 }
 
+// Multiple editorial links may share one click counter even without a
+// verifiable sender. Keep the mismatch visible at low risk only when the
+// independent plain alternative corroborates the issue URL. Do not grant
+// sender trust or change any other score.
+fn editorial_counter(
+    msg: &GuardMessage<'_>,
+    html: Option<&HtmlFacts>,
+    sender: &ParsedSender,
+    text: &TextFacts,
+    claimed: &str,
+    actual: &str,
+) -> bool {
+    if !msg.has_list_unsubscribe
+        || msg.auth.dmarc_pass.is_some()
+        || msg.auth.proves_author()
+        || claimed != sender.registrable
+        || is_freemail_domain(claimed)
+        || text.credential_hits > 0
+        || text.payment_hits > 0
+        || text.urgency_hits > 0
+        || is_high_abuse_gtld(actual)
+        || msg.text.is_empty()
+        || !msg.attachments.is_empty()
+    {
+        return false;
+    }
+    let Some(h) = html else { return false };
+    if msg.text == h.visible_text || h.anchors.len() < 3 || h.forms > 0 || h.meta_refreshes > 0 {
+        return false;
+    }
+    let mut claims = HashSet::new();
+    let mut corroborated = false;
+    for a in &h.anchors {
+        let Some(target) = parse_link(&a.href) else {
+            return false;
+        };
+        if target.registrable != actual
+            || target.has_login_path
+            || target.is_rewritten
+            || target.is_free_host
+            || target.is_ip
+            || target.is_stored_page
+            || target.is_shortener
+            || target.has_userinfo
+            || target.is_punycode
+        {
+            return false;
+        }
+        for claim in claimed_addresses(&a.label) {
+            if claim.has_login_path || claim.has_userinfo || is_brand_domain(&claim.registrable) {
+                return false;
+            }
+            if claim.registrable == claimed && msg.text.split_whitespace().any(|t| t == a.label) {
+                corroborated = true;
+            }
+            claims.insert(claim.registrable);
+        }
+    }
+    corroborated && claims.len() >= 2
+}
+
 /// Evaluate Track 1 deterministic phishing, malware attachment, and BEC impersonation rules.
 pub fn evaluate_phishing_rules(
     msg: &GuardMessage<'_>,
@@ -389,7 +454,11 @@ pub fn evaluate_phishing_rules(
 
     // 2. Link text domain mismatch (`<a href="http://evil">https://paypal.com</a>` or `<img alt>`).
     if let Some((claimed, actual)) = &links.first_mismatch {
-        score += 55;
+        score += if editorial_counter(msg, html, sender, text, claimed, actual) {
+            15
+        } else {
+            55
+        };
         reasons.push((
             95,
             GuardReason::new(GuardReasonCode::LinkTextMismatch, [claimed, actual]),

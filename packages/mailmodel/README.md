@@ -1,10 +1,10 @@
 # mailmodel TypeScript / WebAssembly SDK
 
-Zero-dependency TypeScript and JavaScript SDK for **`mailmodel`** — a compact statistical (`DMG4` + `MMC1`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine compiled from Rust to WebAssembly.
+Zero-dependency TypeScript and JavaScript SDK for **`mailmodel`** — a compact statistical (`DMG5` + `MMC2`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine compiled from Rust to WebAssembly.
 
 - **Zero runtime dependencies**: Plain ESM + self-contained `.wasm` binary + full TypeScript `.d.ts` declarations.
 - **Universal runtime support**: Runs identically in **Node.js 20+**, **Cloudflare Email Workers**, **Deno**, **Bun**, and **Browsers** (no native C++ addons or `"node:fs"` bundler errors).
-- **Sub-millisecond**: ~0.3 ms median per `.eml` message (RFC 5322 MIME parsing, HTML sanitization, phishing rules, `DMG4` two-head spam scoring, and 6-way inbox categorization included).
+- **Sub-millisecond**: ~0.3 ms median per `.eml` message (RFC 5322 MIME parsing, HTML sanitization, phishing rules, `DMG5` two-head spam scoring, and 6-way inbox categorization included).
 
 ## Installation
 
@@ -151,7 +151,7 @@ const clean = sanitizeHtml(
 
 ### `OnlineLearner` (Per-Mailbox CRDT Personalization)
 
-Maintains a compact (~few KB), salted-hash online spam model and dedicated privacy-alias profile per user. JSON snapshots merge commutatively and idempotently across devices or edge workers:
+Maintains a bounded, salted-hash online spam model and dedicated privacy-alias profile per user. JSON snapshots merge commutatively and idempotently across devices or edge workers:
 
 ```ts
 import { OnlineLearner } from "mailmodel";
@@ -178,6 +178,28 @@ const restored = new OnlineLearner({ seed: "user-specific-secret-salt", state: s
 
 ---
 
+## Reusing WASM sessions
+
+```ts
+import { Scorer } from "mailmodel";
+const scorer = new Scorer({ knownCorrespondents: ["sam@example.org"] });
+try {
+  const result = scorer.scoreEml(rawBytes);
+} finally {
+  scorer.close();
+}
+```
+
+`OnlineLearner` accepts the same contact options. Its `recordFeedback` method
+updates Rust state without exporting it. Call `getState()` for a detached
+snapshot. Close the learner when finished. Each reset epoch retains up to
+1,024 votes with explicit decisions taking priority. The most recent 256
+provide per-message overrides. `resetLearned()` preserves alias profiles.
+
+Use decimal strings for all 64-bit IDs in JSON. Old JavaScript snapshots
+containing unsafe integers are rejected because the original identifiers
+cannot be reconstructed. Restore an exact snapshot or rebuild from feedback.
+
 ## Verdict Structure
 
 `score()` and `scoreEml()` return a `GuardVerdict`:
@@ -188,7 +210,7 @@ const restored = new OnlineLearner({ seed: "user-specific-secret-salt", state: s
 | `phishing.score` | `number` (`0..100`) | Cumulative deterministic phishing / BEC risk score |
 | `phishing.reasons` | `GuardReason[]` | Up to 6 ordered machine-readable `{ code, params? }` reasons |
 | `spam.flagged` | `boolean` | `true` when the message should be folded or routed to suspected spam |
-| `spam.probability_bps` | `number` (`0..10000`) | Spam probability in basis points (`9000` = `90.00%`) |
+| `spam.probability_bps` | `number` (`0..10000`) | Policy risk estimate including overrides and rule floors |
 | `spam.protected_known_or_transactional` | `boolean?` | `true` when protected by correspondent trust or domain-self-consistent transactional guardrail |
 | `spam.reasons` | `GuardReason[]` | Reason codes explaining spam classification (`spam_wording`, `disguised_word`, `link_stored_page`, `mx_blocklist_hit`, `personal_learner_spam`) |
 | `category.category` | `"primary" \| "purchases" \| "social" \| "updates" \| "forums" \| "promotions"` | Six-way Gmail-style inbox category (`classifyCategory()` / `classifyCategoryEml()` also return `category` directly) |

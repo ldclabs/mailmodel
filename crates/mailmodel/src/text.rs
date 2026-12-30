@@ -3,6 +3,50 @@
 
 use crate::skeleton::{is_invisible_char, is_latin_twin};
 use icu_normalizer::ComposingNormalizerBorrowed;
+use std::{borrow::Cow, sync::LazyLock};
+
+/// One shared, compact automaton per vocabulary. Bits represent distinct phrases,
+/// including overlapping prefixes and terms used by more than one rule.
+pub(crate) struct PhraseIndex<const N: usize> {
+    matcher: aho_corasick::AhoCorasick,
+    bits: Vec<(usize, u128)>,
+}
+
+impl<const N: usize> PhraseIndex<N> {
+    pub(crate) fn new(groups: [&[&str]; N]) -> Self {
+        let mut bits = Vec::new();
+        let mut patterns = Vec::new();
+        for (group, words) in groups.into_iter().enumerate() {
+            assert!(words.len() <= 128);
+            for (idx, &word) in words.iter().enumerate() {
+                bits.push((group, 1 << idx));
+                patterns.push(word);
+            }
+        }
+        let matcher = aho_corasick::AhoCorasickBuilder::new()
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+            .build(patterns)
+            .expect("static phrase vocabulary");
+        Self { matcher, bits }
+    }
+
+    pub(crate) fn scan(&self, text: &str, word_start: bool) -> [u128; N] {
+        let mut hits = [0; N];
+        for m in self.matcher.find_overlapping_iter(text) {
+            let at = m.start();
+            if word_start
+                && at > 0
+                && text.as_bytes()[at].is_ascii_alphabetic()
+                && text.as_bytes()[at - 1].is_ascii_alphabetic()
+            {
+                continue;
+            }
+            let (group, mask) = self.bits[m.pattern().as_usize()];
+            hits[group] |= mask;
+        }
+        hits
+    }
+}
 
 /// Maximum subject bytes scanned.
 pub const MAX_SUBJECT_BYTES: usize = 1_800;
@@ -218,6 +262,17 @@ pub fn analyze_text_ignoring(
     own_address: &str,
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) -> TextFacts {
+    analyze_for_scoring(subject, body, own_address, ignore, true, None)
+}
+
+pub(crate) fn analyze_for_scoring(
+    subject: &str,
+    body: &str,
+    own_address: &str,
+    ignore: Option<&dyn Fn(&str) -> bool>,
+    online: bool,
+    category: Option<(&str, &mut Vec<u16>)>,
+) -> TextFacts {
     let mut facts = TextFacts {
         // A link below the scanned part is still there to follow.
         text_urls: extract_urls(subject),
@@ -234,34 +289,90 @@ pub fn analyze_text_ignoring(
         count_homograph_words(&clean_subj).saturating_add(count_homograph_words(&clean_body));
     facts.disguised_word = disguised_word(&clean_subj).or_else(|| disguised_word(&clean_body));
     let norm_subj = collapse_spaced_single_cjk(clean_subj.to_lowercase());
+    drop(clean_subj);
     let norm_body = collapse_spaced_single_cjk(clean_body.to_lowercase());
+    drop(clean_body);
 
-    let combined_norm = format!("{norm_subj}\n{norm_body}");
-    facts.urgency_hits = count_phrase_hits(&combined_norm, URGENCY_PHRASES);
-    facts.credential_hits = count_phrase_hits(&combined_norm, CREDENTIAL_PHRASES);
-    facts.payment_hits = count_phrase_hits(&combined_norm, PAYMENT_PHRASES);
+    let subject_hits = TEXT_PHRASES.scan(&norm_subj, true);
+    let body_hits = TEXT_PHRASES.scan(&norm_body, true);
+    let hits: [u128; 23] = std::array::from_fn(|i| subject_hits[i] | body_hits[i]);
+    facts.urgency_hits = hits[0].count_ones() as u16;
+    facts.credential_hits = hits[1].count_ones() as u16;
+    facts.payment_hits = hits[2].count_ones() as u16;
     facts.about_own_mailbox = !own_address.is_empty()
-        && combined_norm
+        && norm_subj
             .lines()
+            .chain(norm_body.lines())
             .any(|line| line.contains(own_address) && count_phrase_hits(line, MAILBOX_PHRASES) > 0);
-    facts.off_platform_contact = detect_off_platform_contact(&combined_norm);
-    facts.crypto_demand = detect_crypto_demand(&combined_norm);
-    facts.scam_solicitation = detect_scam_solicitation(&combined_norm);
-    facts.archive_password_hint = detect_archive_password_hint(&combined_norm);
-    facts.qr_auth_lure = detect_qr_auth_lure(&combined_norm);
+    let [
+        _,
+        _,
+        _,
+        off_platform,
+        coin,
+        demand,
+        advance,
+        money,
+        extortion,
+        ransom,
+        casino,
+        bonus,
+        lottery,
+        prize,
+        pharmacy,
+        sale,
+        invoice,
+        invoice_terms,
+        loan,
+        loan_terms,
+        archive,
+        qr,
+        auth,
+    ] = hits.map(|n| n != 0);
+    facts.off_platform_contact = off_platform;
+    facts.crypto_demand = coin && demand;
+    facts.scam_solicitation = (advance && money)
+        || (extortion && ransom)
+        || (casino && bonus)
+        || (lottery && prize)
+        || (pharmacy && sale)
+        || (invoice && invoice_terms)
+        || (loan && loan_terms);
+    facts.archive_password_hint = archive;
+    facts.qr_auth_lure = qr && auth;
 
     use crate::prior::{body_unigram_slots_ignoring, word_slots_ignoring};
-    let (subject_words, body_words) = tokenize_for_prior_inner(&norm_subj, &norm_body);
+    let subject_words = tokenize_section(&norm_subj, 48);
+    let body_words = tokenize_section(&norm_body, 512);
+    if let Some((local, out)) = category {
+        // Preserve the classifier's independent UTF-8 prefix boundary for long mail.
+        *out = if body.len() <= crate::category::CATEGORY_BODY_BYTES {
+            crate::category::slots_from_words(&subject_words, &body_words, local, ignore)
+        } else {
+            let prefix = truncate_utf8(body, crate::category::CATEGORY_BODY_BYTES);
+            let norm = collapse_spaced_single_cjk(normalize(prefix).to_lowercase());
+            crate::category::slots_from_words(
+                &subject_words,
+                &tokenize_section(&norm, 512),
+                local,
+                ignore,
+            )
+        };
+    }
     facts.body_word_count = body_words.len().min(usize::from(u16::MAX)) as u16;
     facts.body_unigram_seq = body_unigram_slots_ignoring(&body_words, ignore);
     facts.word_slots = word_slots_ignoring(&subject_words, &body_words, ignore);
-    let mut online_tokens = Vec::with_capacity(MAX_ONLINE_TOKENS);
+    if !online {
+        return facts;
+    }
+    let mut online_tokens: Vec<String> =
+        Vec::with_capacity(MAX_ONLINE_TOKENS.min(subject_words.len() + body_words.len()));
     for token in subject_words.into_iter().chain(body_words) {
         if online_tokens.len() >= MAX_ONLINE_TOKENS {
             break;
         }
-        if !online_tokens.contains(&token) {
-            online_tokens.push(token);
+        if !online_tokens.iter().any(|s| s == &token) {
+            online_tokens.push(token.into_owned());
         }
     }
     facts.online_tokens = online_tokens;
@@ -294,21 +405,17 @@ pub fn salted_hash64(salt: &[u8; 16], namespace: &str, key: &str) -> u64 {
 pub fn tokenize_for_prior(subject: &str, body: &str) -> (Vec<String>, Vec<String>) {
     let subj = normalize(truncate_utf8(subject, MAX_SUBJECT_BYTES)).to_lowercase();
     let body = normalize(truncate_utf8(body, MAX_BODY_BYTES)).to_lowercase();
-    tokenize_for_prior_inner(
-        &collapse_spaced_single_cjk(subj),
-        &collapse_spaced_single_cjk(body),
-    )
+    let owned = |s: String, n| {
+        tokenize_section(&collapse_spaced_single_cjk(s), n)
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect()
+    };
+    (owned(subj, 48), owned(body, 512))
 }
 
-fn tokenize_for_prior_inner(norm_subj: &str, norm_body: &str) -> (Vec<String>, Vec<String>) {
-    (
-        tokenize_section(norm_subj, 48),
-        tokenize_section(norm_body, 512),
-    )
-}
-
-fn tokenize_section(normalized_lower: &str, max_words: usize) -> Vec<String> {
-    let mut words: Vec<String> = Vec::with_capacity(max_words.min(128));
+fn tokenize_section(normalized_lower: &str, max_words: usize) -> Vec<Cow<'_, str>> {
+    let mut words = Vec::with_capacity(max_words.min(normalized_lower.len() / 5 + 1).min(128));
     // Markdown `|` and whitespace/quotes split tokens cleanly without dropping table rows.
     for raw_chunk in normalized_lower.split(|c: char| {
         c.is_whitespace()
@@ -331,68 +438,74 @@ fn tokenize_section(normalized_lower: &str, max_words: usize) -> Vec<String> {
     words
 }
 
-fn collect_subwords(chunk: &str, max_words: usize, out: &mut Vec<String>) {
-    let mut current_latin = String::new();
-    let mut current_cjk: Vec<char> = Vec::new();
-
-    let flush_latin = |buf: &mut String, dst: &mut Vec<String>, cap: usize| {
-        if !buf.is_empty() && dst.len() < cap {
-            let token = if buf.len() > 30 {
-                "<long>".to_owned()
-            } else {
-                buf.chars()
-                    .map(|c| if c.is_ascii_digit() { '0' } else { c })
-                    .collect()
-            };
-            dst.push(token);
-        }
-        buf.clear();
+// Borrow common words and CJK n-grams directly from the normalized text.
+fn collect_subwords<'a>(chunk: &'a str, max_words: usize, out: &mut Vec<Cow<'a, str>>) {
+    let mut latin = None;
+    let mut cjk = None;
+    let flush_latin = |start: usize, end: usize, out: &mut Vec<Cow<'a, str>>| {
+        let word = &chunk[start..end];
+        let token = if word.len() > 30 {
+            Cow::Borrowed("<long>")
+        } else if word.bytes().any(|b| b.is_ascii_digit() && b != b'0') {
+            Cow::Owned(
+                word.chars()
+                    .map(|ch| if ch.is_ascii_digit() { '0' } else { ch })
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(word)
+        };
+        out.push(token);
     };
-
-    let flush_cjk = |chars: &mut Vec<char>, dst: &mut Vec<String>, cap: usize| {
-        if chars.len() == 1 && dst.len() < cap {
-            dst.push(chars[0].to_string());
-        } else if chars.len() >= 2 {
-            // Emit both 2-char and 3-char CJK n-grams so terms like "验证码" / "助记词" / "电子发票" stay intact!
-            for i in 0..chars.len() - 1 {
-                if dst.len() >= cap {
-                    break;
-                }
-                let mut bi = String::with_capacity(6);
-                bi.push(chars[i]);
-                bi.push(chars[i + 1]);
-                dst.push(bi);
-                if i + 2 < chars.len() && dst.len() < cap {
-                    let mut tri = String::with_capacity(9);
-                    tri.push(chars[i]);
-                    tri.push(chars[i + 1]);
-                    tri.push(chars[i + 2]);
-                    dst.push(tri);
-                }
+    let flush_cjk = |start: usize, end: usize, out: &mut Vec<Cow<'a, str>>| {
+        let word = &chunk[start..end];
+        let mut it = word
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(word.len()));
+        let mut a = it.next().unwrap();
+        let mut b = it.next().unwrap();
+        let Some(mut c) = it.next() else {
+            out.push(Cow::Borrowed(word));
+            return;
+        };
+        loop {
+            out.push(Cow::Borrowed(&word[a..c]));
+            if out.len() >= max_words {
+                break;
             }
+            let Some(d) = it.next() else { break };
+            out.push(Cow::Borrowed(&word[a..d]));
+            if out.len() >= max_words {
+                break;
+            }
+            (a, b, c) = (b, c, d);
         }
-        chars.clear();
     };
-
-    for ch in chunk.chars() {
+    for (idx, ch) in chunk
+        .char_indices()
+        .chain(std::iter::once((chunk.len(), '\0')))
+    {
+        let east = is_cjk_char(ch);
+        let west = !east
+            && (ch.is_alphanumeric()
+                || matches!(ch, '$' | '€' | '£' | '¥' | '%')
+                || (latin.is_some() && matches!(ch, '\'' | '’' | '-' | '_')));
+        if !west && let Some(start) = latin.take() {
+            flush_latin(start, idx, out);
+        }
+        if !east && let Some(start) = cjk.take() {
+            flush_cjk(start, idx, out);
+        }
         if out.len() >= max_words {
             break;
         }
-        if is_cjk_char(ch) {
-            flush_latin(&mut current_latin, out, max_words);
-            current_cjk.push(ch);
-        } else if ch.is_alphanumeric() || matches!(ch, '$' | '€' | '£' | '¥' | '%') {
-            flush_cjk(&mut current_cjk, out, max_words);
-            current_latin.push(ch);
-        } else if matches!(ch, '\'' | '’' | '-' | '_') && !current_latin.is_empty() {
-            current_latin.push(ch);
-        } else {
-            flush_latin(&mut current_latin, out, max_words);
-            flush_cjk(&mut current_cjk, out, max_words);
+        if east {
+            cjk.get_or_insert(idx);
+        } else if west {
+            latin.get_or_insert(idx);
         }
     }
-    flush_latin(&mut current_latin, out, max_words);
-    flush_cjk(&mut current_cjk, out, max_words);
 }
 
 /// Every HTTP(S) and `www.` address written out in `text`, in order.
@@ -533,13 +646,12 @@ fn has_word_prefix(haystack_lower: &str, phrase: &str) -> bool {
     })
 }
 
-fn any_phrase(haystack_lower: &str, phrases: &[&str]) -> bool {
-    phrases.iter().any(|p| has_word_prefix(haystack_lower, p))
-}
-
-fn detect_off_platform_contact(text: &str) -> bool {
-    any_phrase(
-        text,
+static TEXT_PHRASES: LazyLock<PhraseIndex<23>> = LazyLock::new(|| {
+    PhraseIndex::new([
+        URGENCY_PHRASES,
+        CREDENTIAL_PHRASES,
+        PAYMENT_PHRASES,
+        // off_platform
         &[
             "whatsapp:",
             "whatsapp :",
@@ -557,16 +669,9 @@ fn detect_off_platform_contact(text: &str) -> bool {
             "加微",
             "加v",
         ],
-    )
-}
-
-fn detect_crypto_demand(text: &str) -> bool {
-    let has_coin = any_phrase(
-        text,
+        // coin
         &["btc", "bitcoin", "usdt", "trc20", "bc1q", "monero", "xmr"],
-    );
-    let has_demand = any_phrase(
-        text,
+        // demand
         &[
             "send ",
             "transfer ",
@@ -578,16 +683,7 @@ fn detect_crypto_demand(text: &str) -> bool {
             "within 24 hours",
             "ransom",
         ],
-    );
-    has_coin && has_demand
-}
-
-/// High-precision multi-term conjunctions identifying unambiguous scam or illicit solicitation copy
-/// that never appears in legitimate transactional notices.
-fn detect_scam_solicitation(text: &str) -> bool {
-    // 1. 419 advance-fee / inheritance / oil-proceeds beneficiary pitch.
-    let advance_fee = any_phrase(
-        text,
+        // advance
         &[
             "next of kin",
             "late client",
@@ -596,8 +692,7 @@ fn detect_scam_solicitation(text: &str) -> bool {
             "transfer the fund",
             "sales of crude oil",
         ],
-    ) && any_phrase(
-        text,
+        // money
         &[
             "million",
             "usd",
@@ -607,22 +702,14 @@ fn detect_scam_solicitation(text: &str) -> bool {
             "beneficiary",
             "consent to present you",
         ],
-    );
-    if advance_fee {
-        return true;
-    }
-
-    // 2. Webcam / compromised-device extortion.
-    let sextortion = any_phrase(
-        text,
+        // extortion
         &[
             "recorded you",
             "access to your camera",
             "your webcam",
             "compromised your device",
         ],
-    ) && any_phrase(
-        text,
+        // ransom
         &[
             "btc",
             "bitcoin",
@@ -633,48 +720,27 @@ fn detect_scam_solicitation(text: &str) -> bool {
             "within 24 hours",
             "ransom",
         ],
-    );
-    if sextortion {
-        return true;
-    }
-
-    // 3. Online casino deposit / free-spins solicitation.
-    let casino = any_phrase(
-        text,
+        // casino
         &[
             "free spins",
             "casino bonus",
             "deposit bonus",
             "no deposit bonus",
         ],
-    ) && any_phrase(
-        text,
+        // bonus
         &["casino", "slot machine", "deposit $", "play now", "jackpot"],
-    );
-    if casino {
-        return true;
-    }
-
-    // 4. Sweepstakes / fake lottery winner notification.
-    let lottery = any_phrase(
-        text,
+        // lottery
         &[
             "you won $",
             "you have won $",
             "congratulations winner",
             "selected as a winner",
         ],
-    ) && any_phrase(text, &["claim", "cash prize", "prize", "winner", "million"]);
-    if lottery {
-        return true;
-    }
-
-    // 5. No-prescription illicit online pharmacy.
-    let pharmacy = any_phrase(
-        text,
+        // prize
+        &["claim", "cash prize", "prize", "winner", "million"],
+        // pharmacy
         &["viagra", "cialis", "levitra", "sildenafil", "tadalafil"],
-    ) && any_phrase(
-        text,
+        // sale
         &[
             "no prescription",
             "without prescription",
@@ -682,31 +748,15 @@ fn detect_scam_solicitation(text: &str) -> bool {
             "discreet shipping",
             "cheap ",
         ],
-    );
-    if pharmacy {
-        return true;
-    }
-
-    // 6. Illicit Chinese tax-invoice (`代开发票`) brokerage (never matches real `电子发票已开具`).
-    let fake_fapiao = any_phrase(
-        text,
+        // invoice
         &["代开发票", "代开各类", "代开增值", "代开普票", "代开专票"],
-    ) && any_phrase(
-        text,
+        // invoice_terms
         &["税点", "验证后付款", "保真", "微信同号", "点数优惠"],
-    );
-    if fake_fapiao {
-        return true;
-    }
-
-    // 7. Unlicensed no-collateral loan (`无抵押放款`) solicitation.
-    any_phrase(text, &["无抵押", "免担保", "黑户可贷", "凭身份证贷"])
-        && any_phrase(text, &["当天放款", "极速放款", "放款", "秒批", "下款"])
-}
-
-fn detect_archive_password_hint(text: &str) -> bool {
-    any_phrase(
-        text,
+        // loan
+        &["无抵押", "免担保", "黑户可贷", "凭身份证贷"],
+        // loan_terms
+        &["当天放款", "极速放款", "放款", "秒批", "下款"],
+        // archive
         &[
             "archive password",
             "zip password",
@@ -724,12 +774,7 @@ fn detect_archive_password_hint(text: &str) -> bool {
             "パスワード：",
             "パスワードは",
         ],
-    )
-}
-
-fn detect_qr_auth_lure(text: &str) -> bool {
-    let scan = any_phrase(
-        text,
+        // qr
         &[
             "scan the code",
             "scan this code",
@@ -744,9 +789,7 @@ fn detect_qr_auth_lure(text: &str) -> bool {
             "手机扫描",
             "qrコード",
         ],
-    );
-    let auth = any_phrase(
-        text,
+        // auth
         &[
             "authenticator",
             "2fa",
@@ -763,9 +806,8 @@ fn detect_qr_auth_lure(text: &str) -> bool {
             "验证器",
             "账号权限",
         ],
-    );
-    scan && auth
-}
+    ])
+});
 
 /// Count the Latin words of `text`, as [`normalize`] leaves it, in which Cyrillic or Greek letters pose
 /// as Latin ones (`pаypal`). A Latin stem with a Cyrillic ending (`PDFку`), a compound (`СмартTV`) and a
@@ -849,36 +891,41 @@ fn collapse_spaced_single_cjk(input: String) -> String {
             ' ' | '\t' | '·' | '•' | '‧' | '-' | '_' | '*' | '~' | '/'
         )
     };
-    let chars: Vec<char> = input.chars().collect();
-    if chars.len() < 3 {
-        return input;
-    }
-    let is_isolated_cjk = |idx: usize| -> bool {
-        is_cjk_char(chars[idx])
-            && (idx == 0 || !is_cjk_char(chars[idx - 1]))
-            && (idx + 1 >= chars.len() || !is_cjk_char(chars[idx + 1]))
-    };
-
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if is_isolated_cjk(i) {
-            let mut sep_end = i + 1;
-            let mut sep_count = 0usize;
-            while sep_end < chars.len() && is_inline_sep(chars[sep_end]) && sep_count < 2 {
-                sep_end += 1;
-                sep_count += 1;
-            }
-            if sep_count > 0 && sep_end < chars.len() && is_isolated_cjk(sep_end) {
-                out.push(chars[i]);
-                i = sep_end;
-                continue;
-            }
+    // Inspect at most two separators and the following character. Allocate
+    // only when the first genuine split is found.
+    let mut rest = input.char_indices();
+    let mut was_cjk = false;
+    let mut output = String::new();
+    let mut start = 0;
+    while let Some((idx, ch)) = rest.next() {
+        let isolated = is_cjk_char(ch) && !was_cjk;
+        was_cjk = is_cjk_char(ch);
+        if !isolated {
+            continue;
         }
-        out.push(chars[i]);
-        i += 1;
+        let mut look = rest.clone();
+        let Some((_, first)) = look.next() else { break };
+        if !is_inline_sep(first) {
+            continue;
+        }
+        let Some((mut pos, mut next)) = look.next() else {
+            break;
+        };
+        if is_inline_sep(next) {
+            let Some(pair) = look.next() else { break };
+            (pos, next) = pair;
+        }
+        if is_cjk_char(next) && look.next().is_none_or(|(_, c)| !is_cjk_char(c)) {
+            output.push_str(&input[start..idx + ch.len_utf8()]);
+            start = pos;
+        }
     }
-    out
+    if start == 0 {
+        input
+    } else {
+        output.push_str(&input[start..]);
+        output
+    }
 }
 
 pub(crate) fn is_cjk_char(ch: char) -> bool {
@@ -889,6 +936,9 @@ pub(crate) fn is_cjk_char(ch: char) -> bool {
 }
 
 pub(crate) fn normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
     ComposingNormalizerBorrowed::new_nfkc()
         .normalize(text)
         .chars()
@@ -911,11 +961,12 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Extract normalized sender display-name tokens (`fn:<word>`) for `DMG4` metadata slots.
+/// Extract normalized sender display-name tokens (`fn:<word>`) for `DMG5` metadata slots.
 pub fn extract_display_name_words(display_name: &str) -> Vec<String> {
     let clean_name =
         collapse_spaced_single_cjk(normalize(truncate_utf8(display_name, 256)).to_lowercase());
-    let (mut name_words, _) = tokenize_for_prior_inner(&clean_name, "");
-    name_words.truncate(12);
-    name_words
+    tokenize_section(&clean_name, 12)
+        .into_iter()
+        .map(Cow::into_owned)
+        .collect()
 }

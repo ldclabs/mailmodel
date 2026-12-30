@@ -16,3 +16,4 @@ crate-type = ["cdylib"]
 mail_model = { path = "../mailmodel", features = ["eml"] }
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true

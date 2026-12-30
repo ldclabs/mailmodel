@@ -15,6 +15,7 @@ default = ["eml"]
 eml = ["dep:mail-parser"]
 
 [dependencies]
+aho-corasick.workspace = true
 icu_normalizer.workspace = true
 idna.workspace = true
 mail-parser = { workspace = true, optional = true }

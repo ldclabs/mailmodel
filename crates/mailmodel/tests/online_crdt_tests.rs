@@ -490,3 +490,122 @@ fn content_alone_flags_a_stranger_once_enough_votes_agree() {
     assert!(flagged("Claim the casino bonus and play slots"));
     assert!(!flagged("The notes from our review are ready"));
 }
+
+#[test]
+fn archived_votes_merge_associatively_and_remain_reversible() {
+    let salt = [42; 16];
+    let sk = mail_model::build_sketch_features(&salt, "one@unit.test", "unit.test", &[], &[]);
+    let make = |prefix: &str, n| {
+        let mut state = MailGuardStateV1::default();
+        for i in 0..n {
+            state.apply_feedback(
+                &salt,
+                &format!("{prefix}{i}"),
+                99,
+                Some(FeedbackLabel::Spam),
+                &sk,
+            );
+        }
+        state
+    };
+    let a = make("a", 257);
+    let b = make("b", 256);
+    let c = make("c", 256);
+    let mut left = a.clone();
+    left.merge_crdt(&b);
+    left.merge_crdt(&c);
+    let mut bc = b;
+    bc.merge_crdt(&c);
+    let mut right = a.clone();
+    right.merge_crdt(&bc);
+    assert_eq!(left.total_spam, 769);
+    assert_eq!(right.total_spam, 769);
+    assert_eq!(left, right);
+    assert!(left.features.iter().all(|f| f.spam == 769));
+    left.merge_crdt(&a);
+    assert_eq!(left, right);
+    assert!(!left.apply_feedback(&salt, "a0", 100, Some(FeedbackLabel::Spam), &sk));
+    assert!(left.apply_feedback(&salt, "a0", 100, None, &Default::default()));
+    left.merge_crdt(&right);
+    assert_eq!(left.total_spam, 768);
+    assert!(left.features.iter().all(|f| f.spam == 768));
+}
+
+#[test]
+fn bounded_journal_laws_hold_after_compaction_and_serialization() {
+    use mail_model::online::{MAX_FEATURE_COUNTERS, MAX_RECENT_FEEDBACK, MAX_VOTES};
+    let salt = [9; 16];
+    let branch = |prefix: &str| {
+        let mut state = MailGuardStateV1::default();
+        for i in 0..420 {
+            let name = format!("{prefix}-{i}");
+            let sketch = mail_model::SketchFeatures {
+                weighted_keys: (0..58).map(|key| (key + i * 100, 2)).collect(),
+                ..Default::default()
+            };
+            let label = if i % 3 == 0 {
+                FeedbackLabel::Allowed
+            } else {
+                FeedbackLabel::Spam
+            };
+            state.apply_feedback(&salt, &name, 100, Some(label), &sketch);
+        }
+        state
+    };
+    let a = branch("a");
+    let b = branch("b");
+    let c = branch("c");
+    let joined = |mut x: MailGuardStateV1, y: &MailGuardStateV1| {
+        x.merge_crdt(y);
+        x
+    };
+    let abc = joined(joined(a.clone(), &b), &c);
+    let bca = joined(joined(b.clone(), &c), &a);
+    assert_eq!(abc, bca);
+    assert_eq!(abc, joined(abc.clone(), &abc));
+    assert_eq!(abc, joined(abc.clone(), &c));
+    assert_eq!(abc.recent_feedback.len(), MAX_RECENT_FEEDBACK);
+    assert_eq!(abc.recent_feedback.len() + abc.history.len(), MAX_VOTES);
+    assert!(abc.features.len() <= MAX_FEATURE_COUNTERS);
+    let restored: MailGuardStateV1 =
+        serde_json::from_slice(&serde_json::to_vec(&abc).unwrap()).unwrap();
+    assert_eq!(abc, restored);
+    restored.validate().unwrap();
+    let mut reset = restored;
+    reset.reset_learned();
+    reset.merge_crdt(&abc);
+    assert!(reset.history.is_empty() && reset.features.is_empty());
+    assert_eq!(0, reset.total_ham + reset.total_spam);
+}
+
+#[test]
+fn legacy_numeric_identifiers_roundtrip_as_lossless_strings() {
+    use zeroize::Zeroize;
+    let mut state: MailGuardStateV1 = serde_json::from_value(serde_json::json!({
+        "format":"mailmodel-state/1","v":1,"next_seq":4,"total_spam":2,"total_ham":0,
+        "features":[{"key":u64::MAX,"day":12,"ham":0,"spam":2}],
+        "recent_feedback":[{"email_tag":u64::MAX,"seq":3,"label":"spam","keys":[u64::MAX]}],
+        "alias_profiles":[{"alias_tag":u64::MAX,"domains":[[u64::MAX,1]]}],
+        "archived_tags":[[true,1,u64::MAX-1]]
+    }))
+    .unwrap();
+    state.validate().unwrap();
+    let snapshot = serde_json::to_value(&state).unwrap();
+    assert_eq!(snapshot["features"][0]["key"], u64::MAX.to_string());
+    assert_eq!(
+        snapshot["recent_feedback"][0]["keys"][0],
+        u64::MAX.to_string()
+    );
+    assert_eq!(
+        snapshot["alias_profiles"][0]["domains"][0][0],
+        u64::MAX.to_string()
+    );
+    assert_eq!(snapshot["archived_tags"][0][2], (u64::MAX - 1).to_string());
+    let copy = state.clone();
+    state.merge_crdt(&copy);
+    state.merge_crdt(&copy);
+    assert_eq!(state.total_spam, 2);
+    assert_eq!(state.features[0].spam, 2);
+    state.zeroize();
+    assert_eq!(state, MailGuardStateV1::default());
+}

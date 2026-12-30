@@ -1,0 +1,69 @@
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: Your purchase receipt
+Content-Type: text/plain; charset=utf-8
+
+Thanks for shopping with us. View your order total, items and delivery address.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: Your items are on the way
+Content-Type: text/plain; charset=utf-8
+
+Track the shipment for your purchase. Expected delivery is tomorrow.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: Your return is complete
+Content-Type: text/plain; charset=utf-8
+
+The refund has been issued for the returned items from your order.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: Order confirmed
+Content-Type: text/plain; charset=utf-8
+
+View the order number, shipping address and payment method for this purchase.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: Thanks for your purchase
+Content-Type: text/plain; charset=utf-8
+
+Here is your receipt. The amount includes tax and delivery.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: Package delivery update
+Content-Type: text/plain; charset=utf-8
+
+The parcel for your order was delivered. Review shipping details.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: 购买凭证
+Content-Type: text/plain; charset=utf-8
+
+感谢订购，您可以查看商品明细、支付方式和订单总额。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: 您的包裹已发货
+Content-Type: text/plain; charset=utf-8
+
+商品正在配送，请查看订单详情与运单号。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: 退款已完成
+Content-Type: text/plain; charset=utf-8
+
+退货订单退款已原路返回，查看购买记录。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: 订单收据
+Content-Type: text/plain; charset=utf-8
+
+购买成功，以下是本次交易的商品、数量和金额。

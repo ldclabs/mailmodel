@@ -1,7 +1,7 @@
 //! Pure-Rust RFC 5322 `.eml` and `.mbox` parsing, `Authentication-Results` alignment verification,
 //! external `Received` hop reputation extraction, and benchmark evaluation helpers.
 
-use crate::html::read_html;
+use crate::html::visible_text;
 use crate::links::{parse_sender, registrable_domain};
 use crate::online::MailGuardStateV1;
 use crate::policy::evaluate;
@@ -59,14 +59,50 @@ pub struct ParsedEml {
 /// Parse a raw RFC 5322 `.eml` byte slice into [`ParsedEml`], deriving `TransportAuth` from
 /// topmost `Authentication-Results` and external public-IP `Received` trace headers.
 pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
+    with_parts(raw, default_auth, true, |mut parsed, text, html| {
+        parsed.message.text = text.into_owned();
+        parsed.message.html = html.map(Cow::into_owned);
+        parsed
+    })
+}
+
+/// Borrow single-part UTF-8 bodies directly from the input during scoring.
+/// The HTML reader supplies the text fallback when no plain alternative exists.
+pub fn with_scoring_message<T>(
+    raw: &[u8],
+    auth: AssumedAuth,
+    score: impl FnOnce(&crate::GuardMessage<'_>) -> T,
+) -> T {
+    with_parts(raw, auth, false, |parsed, text, html| {
+        parsed.message.with_guard_message(|msg| {
+            score(&crate::GuardMessage {
+                text: &text,
+                raw_html: html.as_deref(),
+                ..*msg
+            })
+        })
+    })
+}
+
+fn with_parts<T>(
+    raw: &[u8],
+    default_auth: AssumedAuth,
+    owned_fallback: bool,
+    consume: impl FnOnce(ParsedEml, Cow<'_, str>, Option<Cow<'_, str>>) -> T,
+) -> T {
     let Some(message) = MessageParser::new().parse(raw) else {
-        return ParsedEml {
-            message: MessageInput {
-                auth: Some(extract_transport_auth(raw, "", default_auth)),
-                ..MessageInput::default()
+        return consume(
+            ParsedEml {
+                message: MessageInput {
+                    auth: Some(extract_transport_auth(raw, "", default_auth)),
+                    body_present: false,
+                    ..MessageInput::default()
+                },
+                ..ParsedEml::default()
             },
-            ..ParsedEml::default()
-        };
+            Cow::Borrowed(""),
+            None,
+        );
     };
 
     let addresses = |list: Option<AddressList<'_>>| -> Vec<String> {
@@ -81,15 +117,7 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
             })
             .collect()
     };
-    let header = |name: HeaderName<'_>| {
-        message.headers().get(name).map(|field| {
-            String::from_utf8_lossy(field.raw_value())
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-    };
-
+    let headers = RawHeaders::read(raw);
     let from = addresses(message.from()).join(", ");
     let to = addresses(message.to());
     let cc = addresses(message.cc());
@@ -100,18 +128,18 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
         .filter_map(|mailbox| mailbox.address().map(str::to_string))
         .collect();
     let subject = message.subject().unwrap_or_default().to_string();
-    let in_reply_to = header(HeaderName::InReplyTo);
+    let in_reply_to = message.headers().get(HeaderName::InReplyTo).is_some();
     let has_references = message
         .references()
         .into_iter()
         .flat_map(|ids| ids.iter())
         .next()
         .is_some();
-    let has_thread_headers = in_reply_to.is_some() || has_references;
+    let has_thread_headers = in_reply_to || has_references;
     let has_list_unsubscribe = message.headers().get(HeaderName::ListUnsubscribe).is_some();
     let has_list_id = message.headers().get(HeaderName::ListId).is_some()
-        || first_header(raw, "mailing-list").is_some()
-        || first_header(raw, "x-mailing-list").is_some();
+        || headers.first("mailing-list").is_some()
+        || headers.first("x-mailing-list").is_some();
     let list_post_val = message
         .headers()
         .get(HeaderName::ListPost)
@@ -120,31 +148,41 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
                 .trim()
                 .to_ascii_lowercase()
         })
-        .or_else(|| first_header(raw, "list-post").map(|v| v.to_ascii_lowercase()));
-    let precedence = first_header(raw, "precedence")
+        .or_else(|| headers.first("list-post").map(|v| v.to_ascii_lowercase()));
+    let precedence = headers
+        .first("precedence")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let has_list_post = list_post_val
-        .as_deref()
-        .is_some_and(|v| v.contains("mailto:"));
-    let auto_sub = first_header(raw, "auto-submitted")
+    let has_list_post = list_post_val.as_deref().map_or_else(
+        || precedence.trim() == "list",
+        |value| {
+            value
+                .split_whitespace()
+                .next()
+                .is_some_and(|first| first != "no")
+        },
+    );
+    let auto_sub = headers
+        .first("auto-submitted")
         .unwrap_or_default()
         .to_ascii_lowercase();
     let is_auto_submitted = (!auto_sub.is_empty() && auto_sub != "no")
-        || first_header(raw, "x-auto-response-suppress").is_some()
+        || headers.first("x-auto-response-suppress").is_some()
         || precedence.contains("bulk")
         || precedence.contains("auto_reply")
         || precedence.contains("junk");
     let has_list_headers = has_list_unsubscribe || has_list_id;
 
-    let text_body = join_bodies(message.text_body().filter_map(|part| {
-        match part.kind() {
-            PartKind::Text => part.text(),
-            PartKind::Html => part
-                .text()
-                .map(|html| Cow::Owned(read_html(&html, || false, |_| None).facts.visible_text)),
-            _ => None,
+    let fallback_in_html = !owned_fallback
+        && message
+            .text_body()
+            .all(|p| matches!(p.kind(), PartKind::Html) || !p.is_text());
+    let text_body = join_bodies(message.text_body().filter_map(|part| match part.kind() {
+        PartKind::Text => part.text(),
+        PartKind::Html if !fallback_in_html => {
+            part.text().map(|html| Cow::Owned(visible_text(&html)))
         }
+        _ => None,
     }))
     .unwrap_or_default();
 
@@ -154,7 +192,7 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
         .then(|| join_bodies(message.html_bodies()))
         .flatten();
 
-    let html_lower = html_body.as_deref().map(str::to_ascii_lowercase);
+    let html_lower = std::cell::LazyCell::new(|| html_body.as_deref().map(str::to_ascii_lowercase));
     let attachments: Vec<OwnedAttachment> = message
         .root()
         .parts()
@@ -171,7 +209,7 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
                 .content_id()
                 .map(|id| id.trim().trim_matches(['<', '>']).to_ascii_lowercase())
                 .unwrap_or_default();
-            let size = part.decoded().len() as u64;
+            let size = part.decoded_len() as u64;
             let base_mime = content_type
                 .split(';')
                 .next()
@@ -193,28 +231,30 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
         })
         .collect();
 
-    let mail_from = first_header(raw, "return-path")
-        .map(|v| parse_sender(&v).address)
+    let mail_from = headers
+        .first("return-path")
+        .map(|v| parse_sender(v).address)
         .filter(|s| !s.is_empty());
     let rcpt_to = ["delivered-to", "x-original-to"]
         .iter()
-        .find_map(|name| first_header(raw, name))
-        .or_else(|| to.first().cloned())
-        .map(|v| parse_sender(&v).address)
+        .find_map(|name| headers.first(name))
+        .or_else(|| to.first().map(String::as_str))
+        .map(|v| parse_sender(v).address)
         .filter(|s| !s.is_empty());
 
-    let auth = extract_transport_auth(raw, &from, default_auth);
+    let auth = auth_from_headers(&headers, &from, default_auth);
 
-    ParsedEml {
+    drop(html_lower);
+    let parsed = ParsedEml {
         message: MessageInput {
             subject,
             from,
             reply_to,
             mail_from,
             rcpt_to,
-            text: text_body,
-            html: html_body,
-            body_present: true,
+            text: String::new(),
+            html: None,
+            body_present: !raw.is_empty(),
             attachments,
             has_list_headers,
             has_list_id,
@@ -230,18 +270,23 @@ pub fn parse_eml(raw: &[u8], default_auth: AssumedAuth) -> ParsedEml {
         },
         to,
         cc,
-    }
+    };
+    consume(parsed, text_body, html_body)
 }
 
 /// Score a raw RFC 5322 `.eml` message statelessly.
 pub fn score_eml(raw: &[u8], opts: &EmlOptions) -> GuardVerdict {
-    let mut parsed = parse_eml(raw, opts.default_auth);
-    parsed.message.trusted_senders = opts.trusted_senders.clone();
-    parsed.message.known_correspondents = opts.known_correspondents.clone();
-    let trust = parsed.message.build_trust_context();
-    parsed
-        .message
-        .with_guard_message(|msg| evaluate(msg, &trust, None, None))
+    let trust = TrustContext::from_lists(&opts.trusted_senders, &opts.known_correspondents);
+    score_eml_with_context(raw, opts.default_auth, &trust, None, None)
+}
+
+/// Classify raw mail with pre-indexed contacts without scoring the other tracks.
+pub fn classify_category_eml_with_context(
+    raw: &[u8],
+    auth: AssumedAuth,
+    trust: &TrustContext,
+) -> crate::CategoryAssessment {
+    with_scoring_message(raw, auth, |msg| crate::category::classify(msg, trust))
 }
 
 /// Score a raw RFC 5322 `.eml` message with a pre-built [`TrustContext`] and optional CRDT state.
@@ -252,30 +297,38 @@ pub fn score_eml_with_context(
     state: Option<(&MailGuardStateV1, &[u8; 16])>,
     message_id: Option<&str>,
 ) -> GuardVerdict {
-    let parsed = parse_eml(raw, default_auth);
-    parsed
-        .message
-        .with_guard_message(|msg| evaluate(msg, trust, state, message_id))
+    with_scoring_message(raw, default_auth, |msg| {
+        evaluate(msg, trust, state, message_id)
+    })
 }
 
 impl TrustContext {
     /// Extract recipients (`To` and `Cc`) from a raw Sent `.eml` message into this [`TrustContext`].
     pub fn add_sent_eml(&mut self, raw: &[u8]) {
-        let parsed = parse_eml(raw, AssumedAuth::Pass);
-        for recipient in parsed.to.iter().chain(&parsed.cc) {
-            let p = parse_sender(recipient);
-            if p.address.is_empty() && p.registrable.is_empty() {
-                continue;
+        let Some(headers) = MessageParser::new().parse_headers(raw) else {
+            return;
+        };
+        for list in [headers.to(), headers.cc()].into_iter().flatten() {
+            for mailbox in list.mailboxes() {
+                if let Some(address) = mailbox.address() {
+                    match mailbox.name() {
+                        Some(name) => self.add_correspondent(&format!("{name} <{address}>")),
+                        None => self.add_correspondent(address),
+                    }
+                }
             }
-            self.add_correspondent(recipient);
         }
     }
 }
 
 /// Derive [`TransportAuth`] from topmost `Authentication-Results` and external `Received` trace hops.
 pub fn extract_transport_auth(raw: &[u8], from: &str, assumed: AssumedAuth) -> TransportAuth {
-    let (helo_suspect, ptr_missing) = receiving_hop_reputation(raw);
-    let Some(clauses) = receiving_auth_clauses(raw) else {
+    auth_from_headers(&RawHeaders::read(raw), from, assumed)
+}
+
+fn auth_from_headers(headers: &RawHeaders<'_>, from: &str, assumed: AssumedAuth) -> TransportAuth {
+    let (helo_suspect, ptr_missing) = hop_reputation(headers);
+    let Some(clauses) = receiving_auth_clauses(headers) else {
         let (dmarc_pass, author_pass) = match assumed {
             AssumedAuth::Pass => (Some(true), Some(true)),
             AssumedAuth::None => (None, Some(false)),
@@ -340,7 +393,11 @@ pub fn extract_transport_auth(raw: &[u8], from: &str, assumed: AssumedAuth) -> T
 /// Inspect the first external public-IP `Received:` trace written by the receiving MTA (skipping
 /// internal `127.0.0.1` / RFC 1918 hops) for bare-IP/single-label `HELO` and missing `PTR`.
 pub fn receiving_hop_reputation(raw: &[u8]) -> (bool, bool) {
-    for hop in headers_named(raw, "received").into_iter().take(6) {
+    hop_reputation(&RawHeaders::read(raw))
+}
+
+fn hop_reputation(headers: &RawHeaders<'_>) -> (bool, bool) {
+    for hop in headers.named("received").take(6) {
         let lower = hop.to_ascii_lowercase();
         let Some(ip_str) = extract_bracketed_ip(&lower) else {
             continue;
@@ -409,57 +466,76 @@ fn is_internal_hop_ip(ip_str: &str) -> bool {
     }
 }
 
-fn first_header(raw: &[u8], name: &str) -> Option<String> {
-    headers_named(raw, name).into_iter().next()
-}
+/// Keep source order for the trace fields. Unfold only the few headers
+/// needed by policy, borrowing ordinary single-line values.
+struct RawHeaders<'a>(Vec<(&'static str, Cow<'a, str>)>);
 
-fn headers_named(raw: &[u8], name: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut active = false;
-    for line in raw.split(|&b| b == b'\n') {
-        let line = String::from_utf8_lossy(line);
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            break;
-        }
-        if line.starts_with([' ', '\t']) {
-            if active && let Some(last) = out.last_mut() {
-                last.push(' ');
-                last.push_str(line.trim());
+impl<'a> RawHeaders<'a> {
+    fn read(raw: &'a [u8]) -> Self {
+        const FIELDS: &[&str] = &[
+            "received",
+            "authentication-results",
+            "mailing-list",
+            "x-mailing-list",
+            "list-post",
+            "precedence",
+            "auto-submitted",
+            "x-auto-response-suppress",
+            "return-path",
+            "delivered-to",
+            "x-original-to",
+            "x-gmail-labels",
+        ];
+        let mut out = Self(Vec::new());
+        let mut active = false;
+        for raw_line in raw.split(|&b| b == b'\n') {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if line.is_empty() {
+                break;
             }
-        } else if let Some((key, value)) = line.split_once(':') {
-            active = key.trim().eq_ignore_ascii_case(name);
-            if active {
-                out.push(value.trim().to_owned());
+            if matches!(line.first(), Some(b' ' | b'\t')) {
+                if active && let Some((_, value)) = out.0.last_mut() {
+                    let buf = value.to_mut();
+                    buf.push(' ');
+                    buf.push_str(String::from_utf8_lossy(line).trim());
+                }
+                continue;
             }
-        } else {
             active = false;
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                continue;
+            };
+            let name = line[..colon].trim_ascii();
+            if let Some(&key) = FIELDS
+                .iter()
+                .find(|k| name.eq_ignore_ascii_case(k.as_bytes()))
+            {
+                active = true;
+                let value = String::from_utf8_lossy(&line[colon + 1..]);
+                let value = match value {
+                    Cow::Borrowed(v) => Cow::Borrowed(v.trim()),
+                    Cow::Owned(v) => Cow::Owned(v.trim().to_owned()),
+                };
+                out.0.push((key, value));
+            }
         }
+        out
     }
-    out
+
+    fn named(&self, name: &'static str) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .filter_map(move |(key, v)| (*key == name).then_some(v.as_ref()))
+    }
+    fn first(&self, name: &'static str) -> Option<&str> {
+        self.named(name).next()
+    }
 }
 
-fn receiving_auth_clauses(raw: &[u8]) -> Option<Vec<String>> {
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for line in raw.split(|&b| b == b'\n') {
-        let line = String::from_utf8_lossy(line);
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            break;
-        }
-        if line.starts_with([' ', '\t']) {
-            if let Some((_, value)) = headers.last_mut() {
-                value.push(' ');
-                value.push_str(line.trim());
-            }
-        } else if let Some((key, value)) = line.split_once(':') {
-            headers.push((key.trim().to_ascii_lowercase(), value.trim().to_owned()));
-        }
-    }
-
+fn receiving_auth_clauses(headers: &RawHeaders<'_>) -> Option<Vec<String>> {
     let mut authserv: Option<String> = None;
     let mut clauses = Vec::new();
-    for (key, value) in headers {
+    for &(key, ref value) in &headers.0 {
         if key == "received" {
             if authserv.is_some() {
                 break;
@@ -562,12 +638,13 @@ fn split_unquoted_semicolons(input: &str) -> impl Iterator<Item = &str> {
     parts.into_iter()
 }
 
-fn join_bodies<'a>(parts: impl Iterator<Item = Cow<'a, str>>) -> Option<String> {
-    parts.map(Cow::into_owned).reduce(|mut body, part| {
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
+fn join_bodies<'a>(parts: impl Iterator<Item = Cow<'a, str>>) -> Option<Cow<'a, str>> {
+    parts.reduce(|mut body, part| {
+        let buf = body.to_mut();
+        if !buf.is_empty() && !buf.ends_with('\n') {
+            buf.push('\n');
         }
-        body.push_str(&part);
+        buf.push_str(&part);
         body
     })
 }
@@ -724,8 +801,8 @@ pub fn extract_takeout_category_label(raw: &[u8]) -> Option<MailCategory> {
             MailCategory::Primary => 1,
         }
     };
-    for val in headers_named(raw, "x-gmail-labels") {
-        let decoded = decode_rfc2047_utf8(&val);
+    for val in RawHeaders::read(raw).named("x-gmail-labels") {
+        let decoded = decode_rfc2047_utf8(val);
         for raw_tag in decoded.split(',') {
             let tag = raw_tag.trim().trim_matches('"');
             let mapped = match tag {
@@ -865,7 +942,12 @@ fn collect_files(folder: &Path, files: &mut Vec<std::path::PathBuf>) -> io::Resu
             continue;
         } else if kind.is_dir() {
             collect_files(&entry.path(), files)?;
-        } else if kind.is_file() {
+        } else if kind.is_file()
+            && !matches!(
+                entry.path().extension().and_then(|s| s.to_str()),
+                Some("jsonl" | "json" | "md" | "bin" | "tsv" | "csv")
+            )
+        {
             files.push(entry.path());
         }
     }

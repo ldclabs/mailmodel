@@ -1,6 +1,6 @@
 {
   "name": "mailmodel",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Compact statistical and heuristic email spam, phishing, BEC lookalike, and HTML sanitization model (WebAssembly)",
   "type": "module",
   "license": "Apache-2.0",

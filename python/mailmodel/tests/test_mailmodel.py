@@ -117,6 +117,39 @@ class MailModelTests(unittest.TestCase):
         self.assertEqual(res["blocked_remote_images"], 1)
         self.assertIn("Visible copy", res["visible_text"])
 
+    def test_concurrent_votes_and_undo(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        msg = {"from": "alex@example.org", "text": "Friday meeting", "rcpt_to": "me+work@example.com"}
+        with mailmodel.OnlineLearner(seed="review-test") as a:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(lambda i: a.record_feedback(str(i), "spam", msg), range(64)))
+            self.assertEqual(a.state["total_spam"], 64)
+            self.assertEqual(a.score(msg, message_id="5")["user_verdict"], "spam")
+            start_day = int(time.time() // 86400)
+            first = a.feedback("item", "not_spam", msg)
+            self.assertEqual(a.feedback("item", "not_spam", msg), first)
+            self.assertEqual(first["alias_profiles"][0]["domains"][0][1], 1)
+            self.assertIn(first["recent_feedback"][-1]["day"], [start_day, int(time.time() // 86400)])
+            restored = mailmodel.OnlineLearner(seed="review-test", state=json.loads(json.dumps(first)))
+            self.assertEqual(restored.feedback("5", None, {})["total_spam"], 63)
+            restored.reset_learned()
+            self.assertEqual(restored.merge(first)["total_spam"], 0)
+            restored.close()
+            with self.assertRaises(ValueError):
+                a.merge(dict(first, v=2))
+            self.assertEqual(a.to_dict(), first)
+        a.close()
+        with self.assertRaises(RuntimeError):
+            a.score(msg)
+
+    def test_reusable_contacts(self) -> None:
+        contacts = ["Alex Green <alex@example.org>"]
+        msg = {"from": "alex@example.org", "subject": "Meeting", "sender_verified": True}
+        with mailmodel.Scorer(known_correspondents=contacts) as scorer:
+            self.assertEqual(scorer.score(msg), mailmodel.score(msg, known_correspondents=contacts))
+            self.assertFalse(scorer.score_eml(b"")["body_evaluated"])
+
     def test_online_learner_crdt_commutativity(self) -> None:
         a = mailmodel.OnlineLearner(seed="py-mailbox")
         b = mailmodel.OnlineLearner(seed="py-mailbox")

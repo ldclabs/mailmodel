@@ -1,0 +1,79 @@
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: A new follower
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+Someone just started following you. View their profile to follow back.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: A request to connect
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+Review the invitation to connect and see mutual connections.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: New reactions to your photo
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+Your friends reacted to your photo. Open the conversation.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: New comments
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+Someone replied to your post. View the comment and reply.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: You have a new friend request
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+View profile and accept the friend request.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: New profile views
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+People have viewed your profile this week. See who viewed it.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: 你有新的关注者
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+有人关注了你，查看对方主页，了解共同好友。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: 新的互动
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+好友给你的相片点了赞，查看评论。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: 有人回复了你的帖子
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+你的帖子收到了新的评论。点击查看回复。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: 新朋友申请
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+有人希望添加你为好友，请查看好友申请。

@@ -141,3 +141,43 @@ Subject: Deal\r\n\
         Some(MailCategory::Promotions)
     );
 }
+
+#[test]
+fn category_consistency_with_mixed_languages_and_prefix_boundaries() {
+    for n in [0, 500, 4093, 6141, 6144, 59999, 60003] {
+        let text = "a ".repeat(n / 2) + "电子发票 到期提醒 Hello team's new plan 2024";
+        let input = MessageInput {
+            subject: "团队周刊".into(),
+            text,
+            from: "Weekly Digest <news@example.org>".into(),
+            html: Some("<p>Updates for this week</p>".into()),
+            has_list_unsubscribe: true,
+            ..Default::default()
+        };
+        assert_eq!(score(&input).category, classify_category(&input));
+    }
+}
+
+#[test]
+fn receipts_outweigh_footer_promotions_and_optional_list_headers() {
+    let input = MessageInput {
+        from: "Orders <orders@example.org>".into(),
+        subject: "Order confirmation #8844".into(),
+        text: "Your package has shipped. Save 10% off your next visit.".into(),
+        has_list_unsubscribe: true,
+        ..Default::default()
+    };
+    assert_eq!(classify_category(&input).category, MailCategory::Purchases);
+    let discussion = MessageInput {
+        from: "Weekly <updates@example.org>".into(),
+        subject: "Your account activity".into(),
+        text: "Your monthly statement is ready.".into(),
+        has_list_post: true,
+        has_list_unsubscribe: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        classify_category(&discussion).category,
+        MailCategory::Updates
+    );
+}

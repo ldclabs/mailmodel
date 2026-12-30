@@ -10,6 +10,99 @@ use crate::types::FeedbackLabel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use zeroize::Zeroize;
+
+// A JSON number is lossy for most salted identifiers in JavaScript. Emit
+// decimal strings in human-readable snapshots and still read numeric v1 data.
+// Non-human-readable formats retain their native integer representation.
+mod wire {
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Clone, Copy)]
+    struct Id(u64);
+    impl Serialize for Id {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            if s.is_human_readable() {
+                s.collect_str(&self.0)
+            } else {
+                s.serialize_u64(self.0)
+            }
+        }
+    }
+    impl<'de> Deserialize<'de> for Id {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            if !d.is_human_readable() {
+                return u64::deserialize(d).map(Id);
+            }
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum Repr {
+                Number(u64),
+                String(String),
+            }
+            match Repr::deserialize(d)? {
+                Repr::Number(n) => Ok(Id(n)),
+                Repr::String(s) => s.parse().map(Id).map_err(serde::de::Error::custom),
+            }
+        }
+    }
+
+    pub mod id {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+            Id(*v).serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+            Ok(Id::deserialize(d)?.0)
+        }
+    }
+    pub mod keys {
+        use super::*;
+        pub fn serialize<S: Serializer>(keys: &Option<Vec<u64>>, s: S) -> Result<S::Ok, S::Error> {
+            struct Keys<'a>(&'a [u64]);
+            impl Serialize for Keys<'_> {
+                fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                    s.collect_seq(self.0.iter().copied().map(Id))
+                }
+            }
+            keys.as_deref().map(Keys).serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u64>>, D::Error> {
+            Ok(Option::<Vec<Id>>::deserialize(d)?.map(|v| v.into_iter().map(|id| id.0).collect()))
+        }
+    }
+    pub mod domains {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &[(u64, u16)], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(v.iter().map(|&(k, n)| (Id(k), n)))
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(u64, u16)>, D::Error> {
+            Ok(Vec::<(Id, u16)>::deserialize(d)?
+                .into_iter()
+                .map(|(k, n)| (k.0, n))
+                .collect())
+        }
+    }
+    pub mod archive {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &[(bool, u32, u64)], s: S) -> Result<S::Ok, S::Error> {
+            let mut seq = s.serialize_seq(Some(v.len()))?;
+            for &(e, n, k) in v {
+                seq.serialize_element(&(e, n, Id(k)))?;
+            }
+            seq.end()
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Vec<(bool, u32, u64)>, D::Error> {
+            Ok(Vec::<(bool, u32, Id)>::deserialize(d)?
+                .into_iter()
+                .map(|(e, n, k)| (e, n, k.0))
+                .collect())
+        }
+    }
+}
 
 /// Canonical format string stored inside encrypted `kind = "mail_guard"` vault objects.
 /// Persistent schema version tag for [`MailGuardStateV1`].
@@ -20,6 +113,10 @@ pub const MAX_FEATURE_COUNTERS: usize = 4_096;
 
 /// Maximum recent explicit feedback entries retained for idempotency and exact Undo.
 pub const MAX_RECENT_FEEDBACK: usize = 256;
+
+/// Canonical bounded voting window, including the 256 visible overrides.
+/// Older votes contribute sender evidence, not an unmergeable running total.
+pub const MAX_VOTES: usize = 1024;
 
 /// Maximum evicted feedback tags retained so CRDT merges distinguish rolled-off ancestors from concurrent offline votes.
 pub const MAX_ARCHIVED_TAGS: usize = 512;
@@ -111,9 +208,10 @@ pub fn build_sketch_features(
 }
 
 /// One sparse token/domain counter in the CRDT sketch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 pub struct FeatureCounter {
     /// Salted 64-bit feature key.
+    #[serde(with = "wire::id")]
     pub key: u64,
     /// Explicit ham observations.
     pub ham: u16,
@@ -127,13 +225,18 @@ pub struct FeatureCounter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackRecord {
     /// Salted 64-bit email identifier tag.
+    #[serde(with = "wire::id")]
     pub email_tag: u64,
     /// Active feedback direction (`None` means user explicitly cleared/undid prior feedback).
     pub label: Option<FeedbackLabel>,
     /// Logical sequence counter / day stamp for deterministic LWW resolution across devices.
     pub seq: u32,
+    /// Original observation day, also used when rebuilding counters on merge.
+    #[serde(default)]
+    pub day: u16,
     /// Original hashed contributions. The body may be missing or different at undo time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "wire::keys")]
     pub keys: Option<Vec<u64>>,
 }
 
@@ -141,8 +244,10 @@ pub struct FeedbackRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AliasDomainProfile {
     /// Salted 64-bit hash of the normalized privacy alias (`alias@dmsg.net`).
+    #[serde(with = "wire::id")]
     pub alias_tag: u64,
     /// `(salted_sender_domain_hash, approved_delivery_count)` pairs (at most [`MAX_DOMAINS_PER_ALIAS`]).
+    #[serde(with = "wire::domains")]
     pub domains: Vec<(u64, u16)>,
 }
 
@@ -157,6 +262,15 @@ pub enum FeedbackLookup {
     Active(FeedbackLabel),
 }
 
+/// Counts predating the event journal. V1 snapshots lack enough information
+/// to attribute these to individual messages. Preserve them as a monotone base.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyCounts {
+    pub ham: u32,
+    pub spam: u32,
+    pub features: Vec<FeatureCounter>,
+}
+
 /// Synced per-account online spam learner & privacy-alias behavioral profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailGuardStateV1 {
@@ -169,14 +283,19 @@ pub struct MailGuardStateV1 {
     pub reset_epoch: u32,
     /// Monotonic local/merged feedback sequence number.
     pub next_seq: u32,
-    /// Total explicit ham messages trained.
+    /// Ham and allowed votes retained in the model, plus any legacy base.
     pub total_ham: u32,
-    /// Total explicit spam messages trained.
+    /// Spam votes retained in the model, plus any legacy base.
     pub total_spam: u32,
     /// Sorted sparse feature counters (`key` ascending, length <= [`MAX_FEATURE_COUNTERS`]).
     pub features: Vec<FeatureCounter>,
     /// Ring buffer of recent per-email feedback decisions (length <= [`MAX_RECENT_FEEDBACK`]).
     pub recent_feedback: Vec<FeedbackRecord>,
+    /// Compact history for exact cross-replica union and replay detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<FeedbackRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<LegacyCounts>,
     /// Highest passive (`Allowed`) feedback `seq` aged out beyond `archived_tags`.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub archived_passive_floor: u32,
@@ -186,6 +305,7 @@ pub struct MailGuardStateV1 {
     /// Recently evicted `(is_explicit, seq, email_tag)` tuples from `recent_feedback`
     /// (sorted by `(seq, email_tag, is_explicit)`, length <= [`MAX_ARCHIVED_TAGS`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(with = "wire::archive")]
     pub archived_tags: Vec<(bool, u32, u64)>,
     /// Per-privacy-alias approved sender domain profiles (length <= [`MAX_TRACKED_ALIASES`]).
     pub alias_profiles: Vec<AliasDomainProfile>,
@@ -202,6 +322,8 @@ impl Default for MailGuardStateV1 {
             total_spam: 0,
             features: Vec::new(),
             recent_feedback: Vec::new(),
+            history: Vec::new(),
+            legacy: None,
             archived_passive_floor: 0,
             archived_explicit_floor: 0,
             archived_tags: Vec::new(),
@@ -223,16 +345,47 @@ pub(crate) struct OwnerScore {
 }
 
 impl MailGuardStateV1 {
+    /// Check snapshot layout before installing it in a persistent session.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.format != MAIL_GUARD_STATE_FORMAT || self.v != 1 {
+            return Err("unsupported mailmodel state version");
+        }
+        if self.features.len() > MAX_FEATURE_COUNTERS
+            || self.recent_feedback.len() > MAX_RECENT_FEEDBACK
+            || self.history.len() > MAX_VOTES - MAX_RECENT_FEEDBACK
+            || self.archived_tags.len() > MAX_ARCHIVED_TAGS
+            || self
+                .legacy
+                .as_ref()
+                .is_some_and(|c| c.features.len() > MAX_FEATURE_COUNTERS)
+            || self.alias_profiles.len() > MAX_TRACKED_ALIASES
+            || self
+                .alias_profiles
+                .iter()
+                .any(|a| a.domains.len() > MAX_DOMAINS_PER_ALIAS)
+        {
+            return Err("mailmodel state exceeds the configured bounds");
+        }
+        if !self.features.windows(2).all(|p| p[0].key < p[1].key) {
+            return Err("invalid feature ordering");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for r in self.recent_feedback.iter().chain(&self.history) {
+            if !seen.insert(r.email_tag) || r.keys.as_ref().is_some_and(|keys| keys.len() > 58) {
+                return Err("invalid feedback entry");
+            }
+        }
+        Ok(())
+    }
+
     /// Clear all learned spam/ham counters and recent feedback while preserving alias profiles.
     pub fn reset_learned(&mut self) {
         self.reset_epoch = self.reset_epoch.saturating_add(1);
         self.total_ham = 0;
         self.total_spam = 0;
-        self.features.clear();
-        self.recent_feedback.clear();
+        self.erase_votes();
         self.archived_passive_floor = 0;
         self.archived_explicit_floor = 0;
-        self.archived_tags.clear();
         self.next_seq = 1;
     }
 
@@ -270,40 +423,43 @@ impl MailGuardStateV1 {
         let previous = self
             .recent_feedback
             .iter()
-            .position(|r| r.email_tag == email_tag);
-        if let Some(i) = previous {
-            if self.recent_feedback[i].label == new_label {
+            .chain(&self.history)
+            .find(|r| r.email_tag == email_tag);
+        if let Some(old) = previous {
+            // Passive delivery cannot replace a user vote or an explicit undo.
+            if old.label == new_label
+                || (old.is_explicit() && new_label == Some(FeedbackLabel::Allowed))
+            {
                 return false;
             }
         } else if new_label.is_none()
-            && !self
+            || self
                 .archived_tags
                 .iter()
                 .any(|&(_, _, tag)| tag == email_tag)
         {
             return false;
         }
-
-        let keys: Vec<_> = sketch.weighted_keys.iter().map(|&(k, _)| k).collect();
-        if let Some(i) = previous {
-            let old = self.recent_feedback.remove(i);
-            if let Some(label) = old.label {
-                // Older v1 records did not include the original keys.
-                self.adjust_counts(label, -1, 0, old.keys.as_deref().unwrap_or(&keys));
-            }
-        }
-        if let Some(label) = new_label {
-            self.adjust_counts(label, 1, day, &keys);
-        }
-        self.recent_feedback.push(FeedbackRecord {
+        self.upgrade_legacy();
+        let mut records = std::mem::take(&mut self.history);
+        records.append(&mut self.recent_feedback);
+        records.retain(|r| r.email_tag != email_tag);
+        records.push(FeedbackRecord {
             email_tag,
             label: new_label,
             seq: self.next_seq,
-            keys: new_label.map(|_| keys),
+            day,
+            keys: new_label.map(|_| {
+                sketch
+                    .weighted_keys
+                    .iter()
+                    .take(58)
+                    .map(|&(k, _)| k)
+                    .collect()
+            }),
         });
         self.next_seq = self.next_seq.saturating_add(1);
-        self.trim_recent_and_archived();
-        self.enforce_feature_budget();
+        self.project(records);
         true
     }
 
@@ -406,17 +562,17 @@ impl MailGuardStateV1 {
                 entry.1 = entry.1.saturating_add(1);
             } else if profile.domains.len() < MAX_DOMAINS_PER_ALIAS {
                 profile.domains.push((dom_tag, 1));
+                profile.domains.sort_unstable_by_key(|d| d.0);
             }
             return;
         }
 
-        if self.alias_profiles.len() >= MAX_TRACKED_ALIASES {
-            self.alias_profiles.remove(0);
-        }
         self.alias_profiles.push(AliasDomainProfile {
             alias_tag,
             domains: vec![(dom_tag, 1)],
         });
+        self.alias_profiles.sort_unstable_by_key(|p| p.alias_tag);
+        self.alias_profiles.truncate(MAX_TRACKED_ALIASES);
     }
 
     /// True if `alias_address` is a dedicated privacy alias (historically receiving >= 2 approved emails
@@ -449,8 +605,8 @@ impl MailGuardStateV1 {
         !profile.domains.iter().any(|(d, _)| *d == dom_tag)
     }
 
-    /// Merge historical counters by maximum, then count each recent email exactly once.
-    /// Taking the maximum of the full snapshots would lose concurrent votes and revive undos.
+    /// Merge by a per-message maximum, then project onto a deterministic
+    /// top-K window. Counters are a derived index, never independent votes.
     pub fn merge_crdt(&mut self, other: &Self) {
         if self.reset_epoch != other.reset_epoch {
             if self.reset_epoch < other.reset_epoch {
@@ -462,78 +618,168 @@ impl MailGuardStateV1 {
             }
             return;
         }
-
-        // Track exact evicted email tags so concurrent offline branches sharing low local `seq`
-        // numbers are never mistaken for already-archived ancestor votes.
-        let passive_floor = self
-            .archived_passive_floor
-            .max(other.archived_passive_floor);
-        let explicit_floor = self
-            .archived_explicit_floor
-            .max(other.archived_explicit_floor);
-        let mut archived_map: BTreeMap<u64, (u32, bool)> = BTreeMap::new();
-        for &(explicit, seq, tag) in self.archived_tags.iter().chain(&other.archived_tags) {
-            let entry = archived_map.entry(tag).or_insert((seq, explicit));
-            if (seq, explicit) > *entry {
-                *entry = (seq, explicit);
-            }
-        }
-
-        let mut right = other.clone();
-        let mut latest = BTreeMap::new();
-        for side in [&mut *self, &mut right] {
-            for record in std::mem::take(&mut side.recent_feedback) {
-                if let Some(label) = record.label {
-                    side.adjust_counts(label, -1, 0, record.keys.as_deref().unwrap_or_default());
-                }
-                let tier_floor = if record.is_explicit() {
-                    explicit_floor
-                } else {
-                    passive_floor
-                };
-                let already_archived = record.seq <= tier_floor
-                    || archived_map
-                        .get(&record.email_tag)
-                        .is_some_and(|&(arch_seq, _)| record.seq <= arch_seq);
-                if already_archived {
-                    continue;
-                }
-                let entry = latest
-                    .entry(record.email_tag)
-                    .or_insert_with(|| record.clone());
-                if record.order() > entry.order() {
-                    *entry = record;
-                }
-            }
-        }
+        self.upgrade_legacy();
+        let mut migrated;
+        let right = if other.needs_upgrade() {
+            migrated = other.clone();
+            migrated.upgrade_legacy();
+            &migrated
+        } else {
+            other
+        };
         self.next_seq = self.next_seq.max(right.next_seq);
-        self.total_ham = self.total_ham.max(right.total_ham);
-        self.total_spam = self.total_spam.max(right.total_spam);
-        let mut counters = BTreeMap::new();
-        for feature in self.features.drain(..).chain(right.features) {
-            let fc = counters.entry(feature.key).or_insert(feature);
-            fc.ham = fc.ham.max(feature.ham);
-            fc.spam = fc.spam.max(feature.spam);
-            fc.day = fc.day.max(feature.day);
+        if let Some(base) = &right.legacy {
+            let local = self.legacy.get_or_insert_with(Default::default);
+            local.ham = local.ham.max(base.ham);
+            local.spam = local.spam.max(base.spam);
+            let mut map = BTreeMap::new();
+            for f in local.features.iter().chain(&base.features) {
+                let previous = map.entry(f.key).or_insert(*f);
+                previous.ham = previous.ham.max(f.ham);
+                previous.spam = previous.spam.max(f.spam);
+                previous.day = previous.day.max(f.day);
+            }
+            local.features = map.into_values().take(MAX_FEATURE_COUNTERS).collect();
         }
-        self.features = counters.into_values().collect();
-        let mut recent: Vec<_> = latest.into_values().collect();
-        recent.sort_by_key(|r| (r.seq, r.email_tag));
-        for record in &recent {
-            if let Some(label) = record.label {
-                self.adjust_counts(label, 1, 0, record.keys.as_deref().unwrap_or_default());
+        self.archived_passive_floor = self
+            .archived_passive_floor
+            .max(right.archived_passive_floor);
+        self.archived_explicit_floor = self
+            .archived_explicit_floor
+            .max(right.archived_explicit_floor);
+        self.archived_tags.extend_from_slice(&right.archived_tags);
+        self.archived_tags
+            .sort_unstable_by_key(|&(explicit, seq, tag)| (seq, tag, explicit));
+        self.archived_tags.dedup();
+        self.archived_tags
+            .drain(..self.archived_tags.len().saturating_sub(MAX_ARCHIVED_TAGS));
+        let mut latest = BTreeMap::new();
+        for record in self
+            .recent_feedback
+            .iter()
+            .chain(&self.history)
+            .chain(&right.recent_feedback)
+            .chain(&right.history)
+        {
+            // Only legacy snapshots have a floor or tag-only records.
+            let floor = if record.is_explicit() {
+                self.archived_explicit_floor
+            } else {
+                self.archived_passive_floor
+            };
+            if record.seq <= floor
+                || self
+                    .archived_tags
+                    .iter()
+                    .any(|&(_, seq, tag)| tag == record.email_tag && seq >= record.seq)
+            {
+                continue;
+            }
+            let old = latest.entry(record.email_tag).or_insert(record);
+            if record.order() > old.order() {
+                *old = record;
             }
         }
-        self.recent_feedback = recent;
-        self.archived_passive_floor = passive_floor;
-        self.archived_explicit_floor = explicit_floor;
-        self.archived_tags = archived_map
-            .into_iter()
-            .map(|(tag, (seq, explicit))| (explicit, seq, tag))
-            .collect();
-        self.trim_recent_and_archived();
+        self.project(latest.into_values().cloned().collect());
         self.merge_alias_profiles(&right.alias_profiles);
-        self.enforce_feature_budget();
+    }
+
+    fn needs_upgrade(&self) -> bool {
+        self.legacy.is_none()
+            && self.history.is_empty()
+            && u64::from(self.total_spam) + u64::from(self.total_ham)
+                > self
+                    .recent_feedback
+                    .iter()
+                    .filter(|r| r.label.is_some())
+                    .count() as u64
+    }
+
+    fn upgrade_legacy(&mut self) {
+        if !self.needs_upgrade() {
+            return;
+        }
+        let mut base = LegacyCounts {
+            ham: self.total_ham,
+            spam: self.total_spam,
+            features: self.features.clone(),
+        };
+        for r in &self.recent_feedback {
+            let Some(label) = r.label else { continue };
+            let spam = label == FeedbackLabel::Spam;
+            let total = if spam { &mut base.spam } else { &mut base.ham };
+            *total = total.saturating_sub(1);
+            for &key in r.keys.as_deref().unwrap_or_default() {
+                if let Ok(i) = base.features.binary_search_by_key(&key, |f| f.key) {
+                    let f = &mut base.features[i];
+                    let n = if spam { &mut f.spam } else { &mut f.ham };
+                    *n = n.saturating_sub(1);
+                }
+            }
+        }
+        base.features.retain(|f| f.ham != 0 || f.spam != 0);
+        self.legacy = Some(base);
+    }
+
+    fn project(&mut self, mut votes: Vec<FeedbackRecord>) {
+        // Priority must agree with the per-tag order. A surviving record
+        // can only move down in rank in subsequent joins. Its key prefix
+        // therefore never needs to grow, even when a replica is replayed.
+        votes.sort_unstable_by_key(|r| std::cmp::Reverse((r.is_explicit(), r.seq, r.email_tag)));
+        votes.truncate(MAX_VOTES);
+        let (mut ham, mut spam) = (0, 0);
+        let mut features = std::mem::take(&mut self.features);
+        features.clear();
+        if let Some(base) = &self.legacy {
+            ham = base.ham;
+            spam = base.spam;
+            features.extend_from_slice(&base.features);
+        }
+        for (rank, vote) in votes.iter_mut().enumerate() {
+            let Some(label) = vote.label else { continue };
+            let is_spam = label == FeedbackLabel::Spam;
+            let total = if is_spam { &mut spam } else { &mut ham };
+            *total = total.saturating_add(1);
+            let Some(keys) = &mut vote.keys else { continue };
+            // Sender and sender domain precede links and tokens. The total
+            // number of retained keys never exceeds 3,152 for new snapshots.
+            let cap = match rank {
+                0..8 => 58,
+                8..40 => 9,
+                40..256 => 4,
+                _ => 2,
+            };
+            if keys.len() > cap {
+                keys.truncate(cap);
+                keys.shrink_to_fit();
+            }
+            for &key in keys.iter() {
+                features.push(FeatureCounter {
+                    key,
+                    ham: u16::from(!is_spam),
+                    spam: u16::from(is_spam),
+                    day: vote.day,
+                });
+            }
+        }
+        features.sort_unstable_by_key(|f| f.key);
+        features.dedup_by(|current, prev| {
+            if current.key != prev.key {
+                return false;
+            }
+            prev.ham = prev.ham.saturating_add(current.ham);
+            prev.spam = prev.spam.saturating_add(current.spam);
+            prev.day = prev.day.max(current.day);
+            true
+        });
+        features.truncate(MAX_FEATURE_COUNTERS);
+        self.total_ham = ham;
+        self.total_spam = spam;
+        self.features = features;
+        self.recent_feedback.clear();
+        let n = votes.len().min(MAX_RECENT_FEEDBACK);
+        self.recent_feedback.extend(votes.drain(..n).rev());
+        self.history = votes;
     }
 
     /// Commutatively merge monotonic privacy-alias domain profiles via component-wise `max`.
@@ -577,128 +823,33 @@ impl MailGuardStateV1 {
         }
     }
 
-    fn adjust_counts(&mut self, label: FeedbackLabel, delta: i16, day: u16, keys: &[u64]) {
-        let spam = label == FeedbackLabel::Spam;
-        let total = if spam {
-            &mut self.total_spam
-        } else {
-            &mut self.total_ham
-        };
-        *total = total.saturating_add_signed(i32::from(delta));
-        for &key in keys {
-            let idx = match self.features.binary_search_by_key(&key, |f| f.key) {
-                Ok(idx) => idx,
-                Err(idx) if delta > 0 => {
-                    self.features.insert(
-                        idx,
-                        FeatureCounter {
-                            key,
-                            ham: 0,
-                            spam: 0,
-                            day,
-                        },
-                    );
-                    idx
-                }
-                Err(_) => continue,
-            };
-            let entry = &mut self.features[idx];
-            entry.day = entry.day.max(day);
-            let count = if spam {
-                &mut entry.spam
-            } else {
-                &mut entry.ham
-            };
-            *count = count.saturating_add_signed(delta);
+    fn erase_votes(&mut self) {
+        self.features.zeroize();
+        for r in self.recent_feedback.iter_mut().chain(&mut self.history) {
+            r.keys.zeroize();
+            r.email_tag.zeroize();
+            r.seq.zeroize();
+            r.day.zeroize();
+            r.label = None;
         }
+        self.recent_feedback.clear();
+        self.history.clear();
+        self.archived_tags.zeroize();
+        if let Some(legacy) = &mut self.legacy {
+            legacy.features.zeroize();
+        }
+        self.legacy = None;
     }
+}
 
-    fn trim_recent_and_archived(&mut self) {
-        let mut archived_map: BTreeMap<u64, (u32, bool)> = BTreeMap::new();
-        for &(explicit, seq, tag) in &self.archived_tags {
-            let entry = archived_map.entry(tag).or_insert((seq, explicit));
-            if (seq, explicit) > *entry {
-                *entry = (seq, explicit);
-            }
+impl Zeroize for MailGuardStateV1 {
+    fn zeroize(&mut self) {
+        self.erase_votes();
+        for alias in &mut self.alias_profiles {
+            alias.alias_tag.zeroize();
+            alias.domains.zeroize();
         }
-        if self.recent_feedback.len() > MAX_RECENT_FEEDBACK {
-            // Evict passive Screener `Allowed` entries before explicit user `Spam`/`NotSpam`/undo records.
-            self.recent_feedback
-                .sort_by_key(|r| (r.is_explicit(), r.seq, r.email_tag));
-            let overflow = self.recent_feedback.len() - MAX_RECENT_FEEDBACK;
-            for evicted in self.recent_feedback.drain(..overflow) {
-                let explicit = evicted.is_explicit();
-                let entry = archived_map
-                    .entry(evicted.email_tag)
-                    .or_insert((evicted.seq, explicit));
-                if (evicted.seq, explicit) > *entry {
-                    *entry = (evicted.seq, explicit);
-                }
-            }
-        }
-        self.recent_feedback.sort_by_key(|r| (r.seq, r.email_tag));
-
-        let mut archived_vec: Vec<(bool, u32, u64)> = archived_map
-            .into_iter()
-            .map(|(tag, (seq, explicit))| (explicit, seq, tag))
-            .collect();
-        archived_vec.sort_by_key(|&(explicit, seq, tag)| (seq, tag, explicit));
-        if archived_vec.len() > MAX_ARCHIVED_TAGS {
-            let drop_count = archived_vec.len() - MAX_ARCHIVED_TAGS;
-            for (explicit, seq, _) in archived_vec.drain(..drop_count) {
-                if explicit {
-                    self.archived_explicit_floor = self.archived_explicit_floor.max(seq);
-                } else {
-                    self.archived_passive_floor = self.archived_passive_floor.max(seq);
-                }
-            }
-        }
-        self.archived_tags = archived_vec;
-    }
-
-    fn enforce_feature_budget(&mut self) {
-        self.features.retain(|f| f.ham > 0 || f.spam > 0);
-        // Conservative canonical CBOR costs, including the undo keys and archived tag history.
-        // Reserve space for all alias profiles so passive deliveries never need to prune the learner.
-        const AVAILABLE: usize =
-            64 * 1024 - 512 - MAX_TRACKED_ALIASES * (32 + 13 * MAX_DOMAINS_PER_ALIAS);
-        let budget = AVAILABLE
-            .saturating_sub(60 * self.recent_feedback.len() + 18 * self.archived_tags.len());
-        let keys = self
-            .recent_feedback
-            .iter()
-            .filter_map(|r| r.keys.as_ref())
-            .flatten();
-        if self.features.len() <= MAX_FEATURE_COUNTERS
-            && self.features.len() * 38 + keys.clone().count() * 9 <= budget
-        {
-            return;
-        }
-        let mut costs = BTreeMap::new();
-        for key in keys {
-            *costs.entry(*key).or_insert(38) += 9;
-        }
-        self.features.sort_by_key(|f| {
-            std::cmp::Reverse((u32::from(f.ham) + u32::from(f.spam), f.day, f.key))
-        });
-        let mut remaining = budget;
-        self.features.truncate(MAX_FEATURE_COUNTERS);
-        self.features.retain(|f| {
-            let cost = costs.get(&f.key).copied().unwrap_or(38);
-            if cost > remaining {
-                return false;
-            }
-            remaining -= cost;
-            true
-        });
-        self.features.sort_by_key(|f| f.key);
-        for keys in self
-            .recent_feedback
-            .iter_mut()
-            .filter_map(|r| r.keys.as_mut())
-        {
-            keys.retain(|key| self.features.binary_search_by_key(key, |f| f.key).is_ok());
-        }
+        *self = Self::default();
     }
 }
 
@@ -707,14 +858,14 @@ impl FeedbackRecord {
         self.label != Some(FeedbackLabel::Allowed)
     }
 
-    fn order(&self) -> (u32, u8, &Option<Vec<u64>>) {
+    fn order(&self) -> (bool, u32, u8, u16, &Option<Vec<u64>>) {
         let rank = match self.label {
             None => 0,
             Some(FeedbackLabel::Allowed) => 1,
             Some(FeedbackLabel::NotSpam) => 2,
             Some(FeedbackLabel::Spam) => 3,
         };
-        (self.seq, rank, &self.keys)
+        (self.is_explicit(), self.seq, rank, self.day, &self.keys)
     }
 }
 

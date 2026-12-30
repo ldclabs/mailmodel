@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 pub const VERDICT_VERSION: u8 = 1;
 
 /// Monotonic revision of the deterministic rule & statistical policy engine.
-pub const ENGINE_REV: u16 = 5;
+pub const ENGINE_REV: u16 = 6;
 
 /// Origin transport class of a message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,7 +353,7 @@ impl Zeroize for PhishingAssessment {
 pub struct SpamAssessment {
     /// Spam severity level.
     pub level: RiskLevel,
-    /// Calibrated spam probability in basis points (`0..=10_000`).
+    /// Policy risk estimate, including overrides and rule floors, in basis points (`0..=10_000`).
     pub probability_bps: u16,
     /// True when the message should be folded or badged as suspected spam.
     pub flagged: bool,
@@ -400,7 +400,7 @@ pub enum MailCategory {
 }
 
 impl MailCategory {
-    /// Ordered list of all 6 inbox categories matching `MMC1` class indices `0..6`.
+    /// Ordered list of all 6 inbox categories matching `MMC2` class indices `0..6`.
     pub const ALL: [Self; 6] = [
         Self::Primary,
         Self::Purchases,
@@ -527,7 +527,8 @@ impl GuardVerdict {
             .chain(&self.spam.reasons)
             .map(|r| r.code)
             .collect();
-        codes.dedup();
+        let mut seen = std::collections::BTreeSet::new();
+        codes.retain(|&code| seen.insert(code));
         RedactedAgentGuard {
             phishing_level: if self.user_verdict == Some(FeedbackLabel::NotSpam) {
                 RiskLevel::None

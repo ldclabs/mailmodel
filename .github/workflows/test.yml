@@ -40,5 +40,6 @@ jobs:
         run: |
           cargo build --release -p mailmodel-ffi
           python3 -m unittest discover -s python/mailmodel/tests -v
+          python3 scripts/check_sdk_parity.py
           python3 -m pip install --upgrade pip build
           python3 -m build --wheel python/mailmodel

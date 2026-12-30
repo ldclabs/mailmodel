@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   ENGINE_REV,
   OnlineLearner,
+  Scorer,
   VERDICT_VERSION,
   classifyCategory,
   classifyCategoryEml,
@@ -244,4 +245,44 @@ test("6-way Gmail inbox categorization classifies primary, purchases, social, up
     }).category,
     "promotions"
   );
+});
+
+test("lossless feedback, aliases, undo, replay, reset and session lifetime", () => {
+  const msg = {from: "Alex <alex@example.org>", subject: "Lunch plans", rcptTo:"team+news@example.com"};
+  const a = new OnlineLearner({seed:"review-test"});
+  assert.equal(a.getState(), null);
+  const startDay = Math.floor(Date.now() / 86400000);
+  const voted = a.feedback("item-1","spam", msg);
+  const vote = (voted.recent_feedback as {email_tag:string; day:number}[])[0]!;
+  assert.equal(typeof vote.email_tag, "string");
+  assert.ok(vote.day === startDay || vote.day === Math.floor(Date.now() / 86400000));
+  assert.equal(a.score(msg,"item-1").user_verdict,"spam");
+  assert.equal(a.feedback("item-1","spam",msg).total_spam,1);
+  const b = new OnlineLearner({seed:"review-test", state: JSON.parse(JSON.stringify(a))});
+  assert.equal(b.score(msg,"item-1").user_verdict,"spam");
+  assert.equal(b.feedback("item-1", null, msg).total_spam,0);
+  b.recordFeedback("item-2", "not_spam", msg,123);
+  const restored = b.getState();
+  assert.deepEqual(b.feedback("item-2","not_spam",msg,123),restored);
+  b.resetLearned();
+  assert.equal(b.merge(voted).total_spam,0);
+  assert.throws(()=>a.merge({...voted, next_seq:Number.MAX_SAFE_INTEGER+1}),/Lossy/);
+  assert.throws(()=>a.merge({...voted, v:42}),/version/);
+  assert.equal(a.score(msg,"item-1").user_verdict,"spam");
+  a.close();
+  a.close();
+  b.close();
+  assert.throws(()=>a.getState(), /closed/);
+});
+
+test("pre-indexed contacts produce the same verdicts on both input paths", () => {
+  const knownCorrespondents=["Alex Green <alex@example.org>"];
+  const input={from:"alex@example.org", subject:"Meeting", senderVerified:true};
+  const scorer = new Scorer({knownCorrespondents});
+  assert.deepEqual(scorer.score(input),score({...input,knownCorrespondents}));
+  const raw="From: alex@example.org\r\nSubject: Meeting\r\n\r\nHello";
+  assert.deepEqual(scorer.scoreEml(raw,{defaultAuth:"pass"}),
+    scoreEml(raw,{defaultAuth:"pass",knownCorrespondents}));
+  assert.equal(scorer.scoreEml("").body_evaluated,false);
+  scorer.close();
 });

@@ -1,4 +1,4 @@
-//! Train the two-head `DMG4` (`262,144` packed 4-bit slots) table of spam wording, Top-8
+//! Train the two-head `DMG5` (`262,144` packed 4-bit slots) table of spam wording, Top-8
 //! cross-paragraph witness qualification pairs, opening lead-paragraph salience, sliding-window
 //! burst pooling, and 32 document-level dense structural features strictly from public corpora.
 //!
@@ -9,16 +9,15 @@
 //! ```
 
 use mail_model::{
-    AssumedAuth, GuardMessage, TransportAuth, each_message, parse_eml,
+    AssumedAuth, each_message, parse_eml,
     policy::{extract_message_ignoring, visible_body},
     prior::{
-        CODEBOOK_LEN, DENSE_LEN, LEAD_WORDS, MAX_BODY_PAIR_WORDS, SLOTS, TABLE_BYTES, TABLE_HEADER,
-        TABLE_MAGIC, TOP_WITNESSES, UNIGRAM_SLOTS, WINDOW_WORDS, bigram_slot_end,
-        lead_unigram_score_with, length_factor, meta_slot, pair_slot, says_something,
-        select_top_witnesses_with, slot, unigram_slot_count, window_burst_excess_with,
-        witness_length_factor, witness_pair_slot,
+        CODEBOOK_LEN, DENSE_LEN, LEAD_WORDS, MAX_BODY_PAIR_WORDS, MAX_WITNESS_PAIRS, SLOTS,
+        TABLE_BYTES, TABLE_HEADER, TABLE_MAGIC, TOP_WITNESSES, UNIGRAM_SLOTS, WINDOW_WORDS,
+        bigram_slot_end, lead_unigram_score_with, length_factor, meta_slot, pair_slot,
+        says_something, select_top_witnesses_with, slot, unigram_slot_count,
+        window_burst_excess_with, witness_length_factor, witness_pair_slot, witness_slots,
     },
-    receiving_hop_reputation,
     text::{extract_display_name_words, tokenize_for_prior},
 };
 use std::{
@@ -219,11 +218,30 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let out = out.ok_or("--out is missing")?;
 
+    if cfg.passes == 0
+        || ![cfg.decay, cfg.l1]
+            .iter()
+            .all(|x| x.is_finite() && *x >= 0.0)
+        || ![cfg.bulk_list_spam_mult, cfg.bulk_list_ham_mult]
+            .iter()
+            .chain(sources.iter().map(|s| &s.weight))
+            .all(|x| x.is_finite() && *x > 0.0)
+    {
+        return Err("invalid training settings or source weights".into());
+    }
     let mut samples = read(&sources, &ignored_words)?;
+    if !samples.iter().any(|s| s.spam) || !samples.iter().any(|s| !s.spam) {
+        return Err("training requires nonempty ham and spam sources".into());
+    }
     weigh(&mut samples, &sources);
 
     let (mut allow_pos, mut allow_neg, neg_floor, exact_pos, exact_neg) =
         select_stable_slots(&samples, &sources, cfg.min_campaigns);
+
+    for sample in &mut samples {
+        sample.exact_features = Vec::new();
+        sample.subject_norm = String::new();
+    }
 
     // Step 1: Fit & discretely refine Stage-A 4-bit unigrams for both heads so Head 0's quantized
     // unigram table (`stage_a_gen.codebook`, `stage_a_gen.q_unigrams`) is 100% final before
@@ -299,6 +317,9 @@ pub fn run_train(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
         table.push(g | (b << 4));
     }
     assert_eq!(table.len(), TABLE_BYTES);
+    if table[TABLE_HEADER..].iter().all(|&v| v == 0) {
+        return Err("no usable model weights, output unchanged".into());
+    }
     std::fs::write(&out, &table)?;
 
     let nz_gen = head_gen.q_indices.iter().filter(|&&q| q != 0).count();
@@ -358,29 +379,9 @@ fn read(
 
 fn sample(source: usize, spam: bool, raw: &[u8], ignored_words: &HashSet<String>) -> Sample {
     let mail = parse_eml(raw, AssumedAuth::Pass).message;
-    let reply_refs: Vec<&str> = mail.reply_to.iter().map(String::as_str).collect();
     let skip = |word: &str| ignored_words.contains(word);
     let ignore_fn = (!ignored_words.is_empty()).then_some(&skip as &dyn Fn(&str) -> bool);
-    let (helo_suspect, ptr_missing) = receiving_hop_reputation(raw);
-
-    let facts = extract_message_ignoring(
-        &GuardMessage {
-            subject: &mail.subject,
-            from: &mail.from,
-            reply_to: &reply_refs,
-            text: &mail.text,
-            raw_html: mail.html.as_deref(),
-            has_list_headers: mail.has_list_headers,
-            has_thread_headers: mail.has_thread_headers,
-            auth: TransportAuth {
-                helo_suspect,
-                ptr_missing,
-                ..TransportAuth::default()
-            },
-            ..GuardMessage::default()
-        },
-        ignore_fn,
-    );
+    let facts = mail.with_guard_message(|msg| extract_message_ignoring(msg, ignore_fn));
 
     let visible_body = visible_body(facts.html.as_ref(), &mail.text);
     let name_words = extract_display_name_words(&facts.sender.display_name);
@@ -460,8 +461,22 @@ fn collect_exact_features(
     let mut out =
         Vec::with_capacity(subj_words.len() * 2 + body_words.len() * 2 + name_words.len());
 
+    let affixes = |w: &str| {
+        mail_model::prior::word_affixes(w).map(|[a, b]| {
+            [(b"pre:", a), (b"suf:", b)].map(|(prefix, part)| {
+                (
+                    fnv64(&[prefix, part.as_bytes()]),
+                    meta_slot(prefix, part),
+                    FeatureKind::Unigram,
+                )
+            })
+        })
+    };
     let mut prev_s: Option<&str> = None;
     for &w in &subj_words {
+        if let Some(extra) = affixes(w) {
+            out.extend(extra);
+        }
         out.push((
             fnv64(&[b"s:", w.as_bytes()]),
             slot(w, true),
@@ -479,6 +494,11 @@ fn collect_exact_features(
 
     let mut prev_b: Option<&str> = None;
     for (idx, &w) in body_words.iter().enumerate() {
+        if idx < 32
+            && let Some(extra) = affixes(w)
+        {
+            out.extend(extra);
+        }
         out.push((
             fnv64(&[b"b:", w.as_bytes()]),
             slot(w, false),
@@ -566,7 +586,8 @@ fn select_stable_slots(
     sources: &[Source],
     min_campaigns: u32,
 ) -> (Vec<bool>, Vec<bool>, Vec<f32>, usize, usize) {
-    let mut stats: HashMap<u64, ExactStat> = HashMap::with_capacity(640_000);
+    let mut stats: HashMap<u64, ExactStat> =
+        HashMap::with_capacity((samples.len() * 24).min(640_000));
 
     let mut by_dom: Vec<usize> = (0..samples.len()).collect();
     by_dom.sort_unstable_by_key(|&i| samples[i].domain_hash);
@@ -661,30 +682,20 @@ fn populate_witness_pairs(
     allow_pos: &mut [bool],
     allow_neg: &mut [bool],
 ) -> Vec<Vec<u32>> {
-    let mut per_sample: Vec<Vec<u32>> = Vec::with_capacity(samples.len());
-    let mut pair_stats: HashMap<u64, ExactStat> = HashMap::with_capacity(256_000);
-
-    for s in samples {
-        let u_end = unigram_slot_count(&s.slots);
-        let mut top = [0u32; TOP_WITNESSES];
-        let w_cnt = select_top_witnesses_with(
-            &s.slots[..u_end],
-            |slot_id| cb_gen[usize::from(q_gen_unigrams[slot_id as usize])].abs(),
-            &mut top,
-        );
-        let mut pairs = Vec::new();
-        if w_cnt >= 2 {
-            pairs.reserve(w_cnt * (w_cnt - 1) / 2);
-            for a in 0..w_cnt {
-                for b in (a + 1)..w_cnt {
-                    pairs.push(witness_pair_slot(top[a], top[b]));
-                }
-            }
-            pairs.sort_unstable();
-            pairs.dedup();
-        }
-        per_sample.push(pairs);
-    }
+    let mut pair_stats: HashMap<u64, ExactStat> =
+        HashMap::with_capacity((samples.len() * 8).min(256_000));
+    let top_words: Vec<_> = samples
+        .iter()
+        .map(|s| {
+            let mut top = [0; TOP_WITNESSES];
+            let n = select_top_witnesses_with(
+                &s.slots[..unigram_slot_count(&s.slots)],
+                |slot_id| cb_gen[usize::from(q_gen_unigrams[slot_id as usize])].abs(),
+                &mut top,
+            );
+            (top, n)
+        })
+        .collect();
 
     let mut by_dom: Vec<usize> = (0..samples.len()).collect();
     by_dom.sort_unstable_by_key(|&i| samples[i].domain_hash);
@@ -692,13 +703,7 @@ fn populate_witness_pairs(
         let s = &samples[idx];
         let src_w = sources[s.source].weight;
         let dom = s.domain_hash ^ 1;
-        let u_end = unigram_slot_count(&s.slots);
-        let mut top = [0u32; TOP_WITNESSES];
-        let w_cnt = select_top_witnesses_with(
-            &s.slots[..u_end],
-            |slot_id| cb_gen[usize::from(q_gen_unigrams[slot_id as usize])].abs(),
-            &mut top,
-        );
+        let (top, w_cnt) = top_words[idx];
         for a in 0..w_cnt {
             for b in (a + 1)..w_cnt {
                 let exact_key = (u64::from(top[a]) << 32) | u64::from(top[b]);
@@ -726,13 +731,7 @@ fn populate_witness_pairs(
     for &idx in &by_subj {
         let s = &samples[idx];
         let subj = s.subject_hash ^ 1;
-        let u_end = unigram_slot_count(&s.slots);
-        let mut top = [0u32; TOP_WITNESSES];
-        let w_cnt = select_top_witnesses_with(
-            &s.slots[..u_end],
-            |slot_id| cb_gen[usize::from(q_gen_unigrams[slot_id as usize])].abs(),
-            &mut top,
-        );
+        let (top, w_cnt) = top_words[idx];
         for a in 0..w_cnt {
             for b in (a + 1)..w_cnt {
                 let exact_key = (u64::from(top[a]) << 32) | u64::from(top[b]);
@@ -759,7 +758,10 @@ fn populate_witness_pairs(
         }
     }
 
-    per_sample
+    top_words
+        .iter()
+        .map(|(top, n)| witness_slots(&top[..*n], &mut [0; MAX_WITNESS_PAIRS]).to_vec())
+        .collect()
 }
 
 fn dense_sum(dense: &[Weight; DENSE_LEN], mut mask: u32) -> f32 {
@@ -839,6 +841,32 @@ fn compute_head_sample_weights(
     head_weights
 }
 
+/// Contiguous inverted index. Both passes visit rows in the same order, so
+/// coordinate descent sees the same floating point summation order as before.
+struct Postings {
+    offsets: Vec<usize>,
+    rows: Vec<(u32, f32)>,
+}
+impl Postings {
+    fn new(len: usize, visit: impl Fn(&mut dyn FnMut(usize, u32, f32))) -> Self {
+        let mut offsets = vec![0usize; len + 1];
+        visit(&mut |slot, _, _| offsets[slot + 1] += 1);
+        for i in 1..=len {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut rows = vec![(0, 0.0); offsets[len]];
+        let mut next = offsets[..len].to_vec();
+        visit(&mut |slot, id, factor| {
+            rows[next[slot]] = (id, factor);
+            next[slot] += 1;
+        });
+        Self { offsets, rows }
+    }
+    fn get(&self, i: usize) -> &[(u32, f32)] {
+        &self.rows[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
 /// Stage A + Unigram Discrete Coordinate Descent: fit continuous unigrams `[0..UNIGRAM_SLOTS)`,
 /// construct the asymmetric 4-bit (16-level) `asinh` Lloyd-Max codebook, and refine all active
 /// unigram nibbles directly in quantized space under asymmetric false-positive loss.
@@ -915,18 +943,26 @@ fn train_stage_a_unigrams(
     let (codebook, mut q_unigrams) = quantize_4bit_asymmetric(&raw_unigrams);
 
     // Build inverted index over `[0..UNIGRAM_SLOTS)` and run exact discrete coordinate descent!
-    let mut postings: Vec<Vec<(u32, f32)>> = vec![Vec::new(); UNIGRAM_SLOTS];
+    let postings = Postings::new(UNIGRAM_SLOTS, |push| {
+        for (idx, sample) in samples.iter().enumerate() {
+            let n = unigram_slot_count(&sample.slots);
+            let factor = length_factor(n);
+            for &s in &sample.slots[..n] {
+                let si = s as usize;
+                if allow_pos[si] || allow_neg[si] {
+                    push(si, idx as u32, factor);
+                }
+            }
+        }
+    });
     let mut logits: Vec<f32> = Vec::with_capacity(samples.len());
-    for (idx, sample) in samples.iter().enumerate() {
+    for sample in samples {
         let u_end = unigram_slot_count(&sample.slots);
         let factor = length_factor(u_end);
         let mut sum_u = 0.0f32;
         for &s in &sample.slots[..u_end] {
             let si = s as usize;
             sum_u += codebook[usize::from(q_unigrams[si])];
-            if allow_pos[si] || allow_neg[si] {
-                postings[si].push((idx as u32, factor));
-            }
         }
         logits.push(
             sum_u * factor + constant.value + LANGUAGE_STRENGTH * languages[sample.language].value,
@@ -1151,7 +1187,26 @@ fn finish_head_interactions(
         }
     }
 
-    let mut inter_postings: Vec<Vec<(u32, f32)>> = vec![Vec::new(); inter_len];
+    let inter_postings = Postings::new(inter_len, |push| {
+        for (idx, sample) in samples.iter().enumerate() {
+            let n = unigram_slot_count(&sample.slots);
+            let w = &witness_pairs[idx];
+            for (ids, factor) in [
+                (
+                    &sample.slots[n..bigram_slot_end(&sample.slots)],
+                    length_factor(n),
+                ),
+                (w.as_slice(), witness_length_factor(w.len())),
+            ] {
+                for &s in ids {
+                    let si = s as usize;
+                    if allow_pos[si] || allow_neg[si] {
+                        push(si - UNIGRAM_SLOTS, idx as u32, factor);
+                    }
+                }
+            }
+        }
+    });
     let mut logits: Vec<f32> = Vec::with_capacity(samples.len());
     for (idx, sample) in samples.iter().enumerate() {
         let u_end = unigram_slot_count(&sample.slots);
@@ -1165,17 +1220,11 @@ fn finish_head_interactions(
         for &s in &sample.slots[u_end..b_end] {
             let si = s as usize;
             sum_b += inter_scale * codebook[usize::from(q_indices[si])];
-            if allow_pos[si] || allow_neg[si] {
-                inter_postings[si - UNIGRAM_SLOTS].push((idx as u32, b_factor));
-            }
         }
         let mut sum_w = 0.0f32;
         for &s in w_slots {
             let si = s as usize;
             sum_w += inter_scale * codebook[usize::from(q_indices[si])];
-            if allow_pos[si] || allow_neg[si] {
-                inter_postings[si - UNIGRAM_SLOTS].push((idx as u32, w_factor));
-            }
         }
         let d_sum = dense_sum(&dense, sample.dense_mask);
         logits.push(
@@ -1211,6 +1260,7 @@ fn finish_head_interactions(
         INTERACTION_CD_PASSES,
     );
 
+    drop(inter_postings);
     // Final exact post-CD calibration of `(constant, win_weight, lead_weight, dense)` against the
     // completely frozen 4-bit `q_indices` table.
     let final_fixed: Vec<(f32, f32, f32)> = samples
@@ -1296,7 +1346,7 @@ fn finish_head_interactions(
 #[allow(clippy::too_many_arguments)]
 fn discrete_coordinate_descent(
     slot_range: std::ops::Range<usize>,
-    postings: &[Vec<(u32, f32)>],
+    postings: &Postings,
     posting_offset: usize,
     samples: &[Sample],
     head_weights: &[f32],
@@ -1354,7 +1404,7 @@ fn discrete_coordinate_descent(
             if !allow_pos[slot_idx] && !allow_neg[slot_idx] {
                 continue;
             }
-            let post = &postings[slot_idx - posting_offset];
+            let post = postings.get(slot_idx - posting_offset);
             if post.is_empty() {
                 continue;
             }

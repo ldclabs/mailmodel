@@ -182,9 +182,26 @@ assert_eq!(page.facts.visible_text, "Hello world");
 
 For inline `cid:` raster images, call `mail_model::html::read_html(raw_html, allow_remote_images_fn, resolve_cid_fn)` directly.
 
+### Repeated scoring
+
+Build a `TrustContext` once with `TrustContext::from_lists` and reuse
+`context.score(&input)` or `score_eml_with_context` for each message.
+The context supplies the lists for that call. For categories alone use
+`classify_category` or `classify_category_eml_with_context`.
+`html::extract_facts` and `html::visible_text` use the same reader as
+`sanitize_html` without constructing the rendered markup.
+
 ### 5. Multi-Device CRDT Online Learner & AI Agent Redaction
 
-`MailGuardStateV1` stores salted 64-bit feature counters (`derive_guard_salt`) in a bounded, `Zeroize`-capable structure whose `merge_crdt` operation is **commutative and idempotent** across offline devices:
+Explicit votes and undo markers have priority over passive approvals. The
+first 256 retained entries give per-message overrides. The remaining entries
+contribute a bounded prefix of the original keys. Once a vote leaves the
+window, it no longer contributes to the derived counts. Legacy aggregate
+counts are preserved separately. JSON identifiers use decimal strings and
+the decoder also accepts exact numeric IDs from v0.2.0. Call `validate()`
+before installing an imported snapshot.
+
+`MailGuardStateV1` retains up to 1,024 feedback records and salted 64-bit feature counters (`derive_guard_salt`) in a bounded, `Zeroize`-capable structure whose `merge_crdt` operation is **commutative and idempotent** across offline devices:
 
 ```rust
 use mail_model::{
@@ -224,8 +241,8 @@ assert!(!safe_for_agent.spam_flagged);
 - `sdk`: `MessageInput`, `OwnedAttachment`, `TrustContext`, `score`, `score_with_state`, `classify_category`, `sanitize_html`.
 - `eml` *(feature `eml`)*: `parse_eml`, `score_eml`, `score_eml_with_context`, `extract_transport_auth`, `extract_takeout_category_label`, `receiving_hop_reputation`, `each_message`, `SampleVerdict`, `changes`.
 - `policy`: Three-track evaluation pipeline (`evaluate`, `extract_message`, `is_domain_self_consistent_transactional`).
-- `prior`: `DMG4` two-head `262,560`-byte 4-bit packed LUT model (`180,224` unigrams + `49,152` adjacent bigrams + `32,768` Top-8 witness pairs + `2 × 32` dense weights + 28-word lead excess + 24-word burst excess).
-- `category`: `MMC1` 6-way Gmail-style inbox categorization (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`) combining RFC 2369/2919/3834 protocol invariants, multilingual grammars, and a `49,272`-byte 6-class 4-bit residual table.
+- `prior`: `DMG5` two-head `262,560`-byte 4-bit packed LUT model (`180,224` unigrams + `49,152` adjacent bigrams + `32,768` Top-8 witness pairs + `2 × 32` dense weights + 28-word lead excess + 24-word burst excess).
+- `category`: `MMC2` 6-way Gmail-style inbox categorization (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`) combining RFC 2369/2919/3834 protocol invariants, multilingual grammars, and a `49,272`-byte 6-class 4-bit residual table.
 - `rules`, `links`, `skeleton`, `text`, `identity`: Deterministic phishing & BEC detectors, Proofpoint/SafeLinks/SES URL unwrapping, UTS #39 confusable domain skeleton (`DomainLook`), and multilingual evasion normalizer.
 - `html`: Single-pass HTML5 allowlist sanitizer (`read_html`, `MailHtml`, `HtmlFacts`).
 - `online`: Salted CRDT per-mailbox spam learner and dedicated privacy-alias profile (`MailGuardStateV1`).

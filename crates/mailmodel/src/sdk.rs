@@ -158,14 +158,7 @@ impl MessageInput {
 
     /// Build a [`TrustContext`] from `trusted_senders` and `known_correspondents`.
     pub fn build_trust_context(&self) -> TrustContext {
-        let mut ctx = TrustContext::default();
-        for entry in &self.trusted_senders {
-            ctx.add_trusted_sender(entry);
-        }
-        for entry in &self.known_correspondents {
-            ctx.add_correspondent(entry);
-        }
-        ctx
+        TrustContext::from_lists(&self.trusted_senders, &self.known_correspondents)
     }
 
     /// Evaluate with borrowed slices inside `f`.
@@ -222,6 +215,23 @@ impl TrustContext {
     /// Create an empty trust context.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Prepare the address and domain indices once for a batch of messages.
+    pub fn from_lists(trusted: &[String], known: &[String]) -> Self {
+        let mut ctx = Self::new();
+        for entry in trusted {
+            ctx.add_trusted_sender(entry);
+        }
+        for entry in known {
+            ctx.add_correspondent(entry);
+        }
+        ctx
+    }
+
+    /// Score with the pre-built contact lists, ignoring per-message lists.
+    pub fn score(&self, input: &MessageInput) -> GuardVerdict {
+        input.with_guard_message(|msg| evaluate(msg, self, None, None))
     }
 
     /// Add a trusted sender (`"alice@partner.org"` or non-freemail domain `"partner.org"`).
@@ -285,14 +295,11 @@ impl TrustContext {
         let Some((_, domain)) = normalized_addr.rsplit_once('@') else {
             return false;
         };
-        if self.trusted_domains.contains(domain) {
-            return true;
-        }
-        self.trusted_domains.iter().any(|td| {
-            domain.len() > td.len()
-                && domain.ends_with(td.as_str())
-                && domain.as_bytes()[domain.len() - td.len() - 1] == b'.'
-        })
+        !self.trusted_domains.is_empty()
+            && std::iter::successors(Some(domain), |name| {
+                name.split_once('.').map(|(_, suffix)| suffix)
+            })
+            .any(|name| self.trusted_domains.contains(name))
     }
 }
 
@@ -329,13 +336,13 @@ impl CorrespondentOracle for TrustContext {
 
 /// Evaluate a structured [`MessageInput`] statelessly.
 pub fn score(input: &MessageInput) -> GuardVerdict {
-    let trust = input.build_trust_context();
-    input.with_guard_message(|msg| evaluate(msg, &trust, None, None))
+    input.build_trust_context().score(input)
 }
 
 /// Return the 6-way Gmail-style inbox category assessment for `input`.
 pub fn classify_category(input: &MessageInput) -> CategoryAssessment {
-    score(input).category
+    let trust = input.build_trust_context();
+    input.with_guard_message(|msg| crate::category::classify(msg, &trust))
 }
 
 /// Evaluate a structured [`MessageInput`] with a per-mailbox CRDT [`MailGuardStateV1`].

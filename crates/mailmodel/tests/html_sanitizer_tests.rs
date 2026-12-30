@@ -231,3 +231,23 @@ fn the_notes_tell_what_the_copy_shows() {
         "<a href=\"https://example.org/0\" rel=\"noopener noreferrer\" target=\"_blank\">link0 <a"
     ));
 }
+
+#[test]
+fn facts_and_text_modes_share_the_complete_reader() {
+    for s in [
+        "<TABLE><TR><TD>Hi</TD><td>there</td></tr></table>",
+        "<p>a <b>bc</b>d</p>\r\n<p> 你好 &amp; welcome </p>",
+        "<A HREF='https://example.org/a?x=1&amp;y=2'> one <img alt='x' src='https://example.org/a.jpg'> two</a>",
+        "<div style='DISPLAY: none'>preview</div><p>real</p><form action='/go'><input type='password'></form>",
+        "<span>abc</span><br>def <img src='cid:pic' alt='caption'>",
+    ] {
+        let full = mail_model::sanitize_html(s, true);
+        let facts = mail_model::html::extract_facts(s);
+        assert_eq!(full.facts.visible_text, facts.visible_text);
+        assert_eq!(facts.visible_text, mail_model::html::visible_text(s));
+        assert_eq!(full.facts.anchors, facts.anchors);
+        assert_eq!(full.facts.form_actions, facts.form_actions);
+        assert_eq!(full.facts.images, facts.images);
+        assert_eq!(full.facts.hidden_text_bytes, facts.hidden_text_bytes);
+    }
+}

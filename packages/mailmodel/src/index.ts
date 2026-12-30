@@ -27,23 +27,16 @@ interface WasmExports {
     optsLen: number
   ): number;
   mailmodel_sanitize_html(ptr: number, len: number): number;
-  mailmodel_online_evaluate(
-    reqPtr: number,
-    reqLen: number,
-    emlPtr: number,
-    emlLen: number
+  mailmodel_classify(ptr: number, len: number, raw: number, rawLen: number, isRaw: number): number;
+  mailmodel_session_new(): number;
+  mailmodel_session_free(handle: number): void;
+  mailmodel_session_call(
+    handle: number, reqPtr: number, reqLen: number, emlPtr: number, emlLen: number
   ): number;
-  mailmodel_online_feedback(
-    reqPtr: number,
-    reqLen: number,
-    emlPtr: number,
-    emlLen: number
-  ): number;
-  mailmodel_online_merge(ptr: number, len: number): number;
 }
 
 export const VERDICT_VERSION = 1;
-export const ENGINE_REV = 5;
+export const ENGINE_REV = 6;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -195,7 +188,10 @@ export function score(input: MessageInput): GuardVerdict {
 
 /** Classify a structured email into one of the 6 Gmail-style inbox categories. */
 export function classifyCategory(input: MessageInput): CategoryAssessment {
-  return score(input).category;
+  const wasm = ensureExports();
+  return withBytes(wasm, encoder.encode(JSON.stringify(input)), (ptr, len) =>
+    readFfiJson<CategoryAssessment>(wasm, wasm.mailmodel_classify(ptr, len, 0, 0, 0))
+  );
 }
 
 /** Score raw RFC 5322 `.eml` bytes (or string) with automatic `Authentication-Results` parsing. */
@@ -223,7 +219,12 @@ export function classifyCategoryEml(
   rawEml: Uint8Array | ArrayBuffer | string,
   options?: EmlOptions
 ): CategoryAssessment {
-  return scoreEml(rawEml, options).category;
+  const wasm = ensureExports();
+  return withBytes(wasm, encoder.encode(JSON.stringify(options ?? {})), (ptr, len) =>
+    withBytes(wasm, toBytes(rawEml), (ep, el) =>
+      readFfiJson<CategoryAssessment>(wasm, wasm.mailmodel_classify(ptr, len, ep, el, 1))
+    )
+  );
 }
 
 /** Sanitize email HTML in a single pass and extract visible text and structural facts. */
@@ -240,112 +241,109 @@ export function sanitizeHtml(
   );
 }
 
-/**
- * Per-mailbox CRDT online spam learner & dedicated privacy-alias profile.
- * State can be serialized via `toJSON()` and merged commutatively across devices via `merge()`.
- */
-export class OnlineLearner {
-  private readonly seed: string;
-  private state: MailGuardState | null;
+type Contacts = Pick<EmlOptions,
+  "knownCorrespondents" | "known_correspondents" | "trustedSenders" | "trusted_senders"
+>;
+interface LearnerOptions extends Contacts {
+  seed?: string;
+  state?: MailGuardState | null;
+}
 
-  constructor(options?: { seed?: string; state?: MailGuardState | null }) {
-    this.seed = options?.seed ?? "mailmodel-default-seed";
-    this.state = options?.state ?? null;
+// Retain the original WASM instance across initSync()/init() replacements.
+const sessions = typeof FinalizationRegistry === "undefined" ? undefined :
+  new FinalizationRegistry<{ wasm: WasmExports; handle: number }>(
+    ({ wasm, handle }) => wasm.mailmodel_session_free(handle)
+  );
+
+function snapshotJson(_key: string, value: unknown): unknown {
+  if (typeof value === "number" && !Number.isSafeInteger(value)) {
+    throw new RangeError("Lossy legacy learner snapshot. Restore the original exact integer IDs as decimal strings.");
   }
+  return value;
+}
 
-  /** Score a structured message using both the static `DMG4` model and learned user feedback. */
-  score(input: MessageInput, messageId?: string): GuardVerdict {
-    const wasm = ensureExports();
-    const req = encoder.encode(
-      JSON.stringify({
-        seed: this.seed,
-        state: this.state,
-        message_id: messageId ?? null,
-        message: input,
-      })
-    );
-    return withBytes(wasm, req, (ptr, len) =>
-      readFfiJson<GuardVerdict>(
-        wasm,
-        wasm.mailmodel_online_evaluate(ptr, len, 0, 0)
-      )
-    );
-  }
+/** Reuse the Rust contact indices across a batch. Call close() when finished. */
+export class Scorer {
+  private readonly wasm: WasmExports;
+  private handle: number;
 
-  /** Score raw `.eml` bytes using both the static `DMG4` model and learned user feedback. */
-  scoreEml(
-    rawEml: Uint8Array | ArrayBuffer | string,
-    options?: EmlOptions,
-    messageId?: string
-  ): GuardVerdict {
-    const wasm = ensureExports();
-    const emlBytes = toBytes(rawEml);
-    const req = encoder.encode(
-      JSON.stringify({
-        seed: this.seed,
-        state: this.state,
-        message_id: messageId ?? null,
-        options: options ?? null,
-      })
-    );
-    return withBytes(wasm, req, (rPtr, rLen) =>
-      withBytes(wasm, emlBytes, (ePtr, eLen) =>
-        readFfiJson<GuardVerdict>(
-          wasm,
-          wasm.mailmodel_online_evaluate(rPtr, rLen, ePtr, eLen)
-        )
-      )
-    );
-  }
-
-  /** Record user feedback (`"spam"`, `"not_spam"`, `"allowed"`, or `null` to undo). */
-  feedback(
-    messageId: string,
-    label: FeedbackLabel | null,
-    message: MessageInput,
-    nowDays = 20_818
-  ): MailGuardState {
-    const wasm = ensureExports();
-    const req = encoder.encode(
-      JSON.stringify({
-        seed: this.seed,
-        state: this.state,
-        message_id: messageId,
-        label,
-        now_days: nowDays,
-        message,
-      })
-    );
-    this.state = withBytes(wasm, req, (ptr, len) =>
-      readFfiJson<MailGuardState>(
-        wasm,
-        wasm.mailmodel_online_feedback(ptr, len, 0, 0)
-      )
-    );
-    return this.state;
-  }
-
-  /** Commutatively and idempotently merge another replica's CRDT state into this learner. */
-  merge(otherState: MailGuardState): MailGuardState {
-    if (!this.state) {
-      this.state = structuredClone(otherState);
-      return this.state;
+  constructor(contacts: Contacts = {}, learner?: LearnerOptions) {
+    this.wasm = ensureExports();
+    this.handle = this.wasm.mailmodel_session_new();
+    if (!this.handle) throw new Error("mailmodel session allocation failed");
+    try {
+      this.call({
+        op: "init", options: contacts, seed: learner?.seed, state: learner?.state,
+      }, undefined, true);
+      sessions?.register(this, { wasm: this.wasm, handle: this.handle }, this);
+    } catch (err) {
+      this.close();
+      throw err;
     }
-    const wasm = ensureExports();
-    const req = encoder.encode(
-      JSON.stringify({ left: this.state, right: otherState })
+  }
+
+  close(): void {
+    if (this.handle) {
+      sessions?.unregister(this);
+      this.wasm.mailmodel_session_free(this.handle);
+      this.handle = 0;
+    }
+  }
+
+  protected call<T>(input: object, raw: Uint8Array = new Uint8Array(0), snapshot = false): T {
+    const req = encoder.encode(JSON.stringify(input, snapshot ? snapshotJson : undefined));
+    const wasm = this.wasm;
+    if (!this.handle) throw new Error("mailmodel session is closed");
+    return withBytes(wasm, req, (ptr, len) =>
+      withBytes(wasm, raw, (ep, el) =>
+        readFfiJson<T>(wasm, wasm.mailmodel_session_call(this.handle, ptr, len, ep, el))
+      )
     );
-    this.state = withBytes(wasm, req, (ptr, len) =>
-      readFfiJson<MailGuardState>(wasm, wasm.mailmodel_online_merge(ptr, len))
-    );
-    return this.state;
+  }
+
+  score(input: MessageInput, messageId?: string): GuardVerdict {
+    return this.call({ op: "score", message: input, message_id: messageId });
+  }
+
+  scoreEml(rawEml: Uint8Array | ArrayBuffer | string, options?: EmlOptions, messageId?: string): GuardVerdict {
+    return this.call({ op: "eml", options, message_id: messageId }, toBytes(rawEml));
+  }
+}
+
+/** Persistent mailbox learner. Snapshot identifiers are lossless decimal strings. */
+export class OnlineLearner extends Scorer {
+  constructor({ seed = "mailmodel-default-seed", state, ...contacts }: LearnerOptions = {}) {
+    super(contacts, { seed, state });
+  }
+
+  feedback(
+    messageId: string, label: FeedbackLabel | null, message: MessageInput,
+    nowDays = Math.floor(Date.now() / 86400000)
+  ): MailGuardState {
+    return this.call({ op: "feedback", message_id: messageId, label, message, now_days: nowDays });
+  }
+
+  /** Record a vote without exporting the snapshot. Useful for batches. */
+  recordFeedback(
+    messageId: string, label: FeedbackLabel | null, message: MessageInput,
+    nowDays = Math.floor(Date.now() / 86400000)
+  ): void {
+    this.call({ op: "feedback", message_id: messageId, label, message, now_days: nowDays, skip_export: true });
+  }
+
+  merge(state: MailGuardState): MailGuardState {
+    return this.call({ op: "merge", state }, undefined, true);
+  }
+
+  resetLearned(): void {
+    this.call({ op: "reset", skip_export: true });
   }
 
   getState(): MailGuardState | null {
-    return this.state;
+    return this.call({ op: "export" });
   }
 
   toJSON(): MailGuardState | null {
-    return this.state;
+    return this.getState();
   }
 }

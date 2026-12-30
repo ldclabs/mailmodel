@@ -51,8 +51,8 @@ mailmodel {} (engine_rev {})
 
 USAGE:
   mailmodel score <file.eml> [--auth none|pass|fail] [--sent <path>...] [--trust <addr|domain>...]
-  mailmodel eval  [--ham <path>...] [--spam <path>...] [--phish <path>...] [--sent <path>...] [--auth pass|none|fail] [--out <verdicts.jsonl>] [--baseline <old.jsonl>]
-  mailmodel eval-category [--primary <path>...] [--purchases <path>...] [--social <path>...] [--updates <path>...] [--forums <path>...] [--promotions <path>...] [--sent <path>...]
+  mailmodel eval  [--ham <path>...] [--spam <path>...] [--phish <path>...] [--sent <path>...] [--auth pass|none|fail] [--out <verdicts.jsonl>] [--baseline <old.jsonl>] [--quantiles]
+  mailmodel eval-category [--primary <path>...] [--purchases <path>...] [--social <path>...] [--updates <path>...] [--forums <path>...] [--promotions <path>...] [--sent <path>...] [--takeout-mbox <path>] [--auth pass|none|fail]
   mailmodel train --ham <path>... --spam <path>... [--weight <f32>] [--ignore <w1,w2>] [--out crates/mailmodel/src/spam_words.bin]
   mailmodel train-category [--primary <path>...] [--purchases <path>...] [--social <path>...] [--updates <path>...] [--forums <path>...] [--promotions <path>...] [--auto-split-ham <path>...] --out crates/mailmodel/src/category_words.bin",
         env!("CARGO_PKG_VERSION"),

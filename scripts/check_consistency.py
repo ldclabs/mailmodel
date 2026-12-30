@@ -47,17 +47,15 @@ def main() -> int:
         return 1
 
     weights = ROOT / "crates/mailmodel/src/spam_words.bin"
-    if not weights.is_file() or weights.stat().st_size < 65536:
-        print(f"Missing or truncated weights file: {weights}", file=sys.stderr)
-        return 1
-
     cat_weights = ROOT / "crates/mailmodel/src/category_words.bin"
-    if not cat_weights.is_file() or cat_weights.stat().st_size < 32768:
-        print(
-            f"Missing or truncated category weights file: {cat_weights}",
-            file=sys.stderr,
-        )
-        return 1
+    for table, magic, size in (
+        (weights, b"DMG5", 262560),
+        (cat_weights, b"MMC2", 49272),
+    ):
+        if (not table.is_file() or table.stat().st_size != size
+                or not table.read_bytes().startswith(magic)):
+            print(f"Missing or invalid {magic.decode()} table: {table}", file=sys.stderr)
+            return 1
 
     root_readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for rel in (

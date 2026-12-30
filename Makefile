@@ -9,7 +9,7 @@ build-native:
 	@cargo build --release -p mailmodel-ffi
 	@$(PYTHON) -c 'import json, pathlib, shutil, subprocess, sys; lib = "libmailmodel.dylib" if sys.platform == "darwin" else ("mailmodel.dll" if sys.platform == "win32" else "libmailmodel.so"); tdir = pathlib.Path(json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))["target_directory"]); dst = pathlib.Path("python/mailmodel/src/mailmodel/_native"); dst.mkdir(parents=True, exist_ok=True); shutil.copy2(tdir / "release" / lib, dst / lib)'
 
-build: build-wasm build-native
+build: build-native
 	@pnpm -r build
 
 lint:
@@ -29,6 +29,7 @@ test: build
 	@cargo test --workspace --all-features
 	@pnpm -r test
 	@$(PYTHON) -m unittest discover -s python/mailmodel/tests -v
+	@$(PYTHON) scripts/check_sdk_parity.py
 
 # Set the SDK version in all manifests: make version VERSION=X.Y.Z
 version:

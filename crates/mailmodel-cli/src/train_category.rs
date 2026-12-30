@@ -1,4 +1,4 @@
-//! Train and evaluate the 6-way Gmail-style inbox category model (`MMC1`, `category_words.bin`).
+//! Train and evaluate the 6-way Gmail-style inbox category model (`MMC2`, `category_words.bin`).
 //!
 //! `train-category` fits residual 6-class multinomial weights on top of
 //! [`mail_model::category::protocol_and_grammar_logits`] strictly from permissive public corpora,
@@ -6,14 +6,13 @@
 //! deterministic `49,272`-byte `crates/mailmodel/src/category_words.bin` table.
 
 use mail_model::{
-    AssumedAuth, GuardMessage, MailCategory, TransportAuth, TrustContext,
+    AssumedAuth, MailCategory, TrustContext,
     category::{
         CAT_CODEBOOK_LEN, CAT_COUNT, CAT_SLOTS, CAT_TABLE_BYTES, CAT_TABLE_HEADER, CAT_TABLE_MAGIC,
         cat_length_factor, category_word_slots, protocol_and_grammar_logits,
     },
-    each_message, extract_takeout_category_label, parse_eml,
+    classify_category_eml_with_context, each_message, extract_takeout_category_label, parse_eml,
     policy::{extract_message_ignoring, visible_body},
-    score_eml_with_context,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -146,13 +145,93 @@ pub fn run_train_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
         return Err("at least one category source is required".into());
     }
 
+    if sources
+        .iter()
+        .any(|s| !s.weight.is_finite() || s.weight <= 0.0)
+    {
+        return Err("source weights must be positive and finite".into());
+    }
     let mut samples = read_samples(&sources, &ignored_words)?;
     let class_active = weigh_samples(&mut samples, &sources);
-    let active_class_cnt = class_active.iter().filter(|&&a| a).count().max(1) as f32;
+    if class_active.iter().filter(|&&a| a).count() < 2 {
+        return Err("at least two populated classes are required".into());
+    }
+    for sample in &mut samples {
+        sample.subject_norm = String::new();
+    }
+    let calibration = calibrate(&samples, class_active, sources.len());
+    let (mut bytes, nz, eligible_count) = fit(&samples, class_active, (0..samples.len()).collect());
+    if nz == 0 {
+        return Err("no usable category weights, output unchanged".into());
+    }
+    bytes[4..8].copy_from_slice(&calibration.to_le_bytes());
+    std::fs::write(&out, &bytes)?;
+    println!(
+        "trained MMC2: {} messages, {} eligible slots ({:.1}%), {} non-zero class nibbles -> {} ({} bytes)",
+        samples.len(),
+        eligible_count,
+        eligible_count as f64 * 100.0 / CAT_SLOTS as f64,
+        nz,
+        out.display(),
+        bytes.len()
+    );
+    Ok(())
+}
 
+// Estimate reliability for unseen sources. Only public training inputs enter
+// these folds. We refit on all rows for deployment after estimating temperature.
+fn calibrate(samples: &[CatSample], active: [bool; CAT_COUNT], sources: usize) -> u32 {
+    const FOLDS: usize = 3;
+    let mut flags = 1u32;
+    if sources < FOLDS || samples.len() < 100 {
+        return flags;
+    }
+    let mut losses = [[0.0f64; 32]; CAT_COUNT];
+    let mut counts = [0usize; CAT_COUNT];
+    for held in 0..FOLDS {
+        let order: Vec<_> = (0..samples.len())
+            .filter(|&idx| samples[idx].source % FOLDS != held)
+            .collect();
+        if order.is_empty() {
+            continue;
+        }
+        let (table, _, _) = fit(samples, active, order);
+        for sample in samples.iter().filter(|s| s.source % FOLDS == held) {
+            let residual =
+                mail_model::category::category_table_logits_from_bytes(&table, &sample.slots);
+            let z: [f32; CAT_COUNT] = std::array::from_fn(|c| sample.base_logits[c] + residual[c]);
+            let best = mail_model::category::logits_to_assessment(&z)
+                .category
+                .index();
+            counts[best] += 1;
+            for (i, loss) in losses[best].iter_mut().enumerate() {
+                let t = mail_model::category::temperature(i as u32);
+                let sum: f64 = z.iter().map(|v| f64::from((*v - z[best]) / t).exp()).sum();
+                *loss += f64::from(sample.weight)
+                    * (sum.ln() + f64::from((z[best] - z[sample.cat]) / t));
+            }
+        }
+    }
+    for (c, curve) in losses.iter().enumerate() {
+        if counts[c] >= 30 {
+            let code = (0..32)
+                .min_by(|&a, &b| curve[a].total_cmp(&curve[b]))
+                .unwrap_or(0);
+            flags |= (code as u32) << (1 + 5 * c);
+        }
+    }
+    flags
+}
+
+fn fit(
+    samples: &[CatSample],
+    class_active: [bool; CAT_COUNT],
+    mut order: Vec<usize>,
+) -> (Vec<u8>, usize, usize) {
+    let active_class_cnt = class_active.iter().filter(|&&a| a).count() as f32;
     let mut slot_docs = vec![0u32; CAT_SLOTS];
-    for s in &samples {
-        for &slot_id in &s.slots {
+    for &idx in &order {
+        for &slot_id in &samples[idx].slots {
             slot_docs[usize::from(slot_id)] += 1;
         }
     }
@@ -161,7 +240,6 @@ pub fn run_train_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let mut weights = vec![[AdaWeight::NEW; CAT_COUNT]; CAT_SLOTS];
     let mut bias = [AdaWeight::NEW; CAT_COUNT];
-    let mut order: Vec<usize> = (0..samples.len()).collect();
     let mut rng = 0x243f_6a88_85a3_08d3u64;
 
     for _ in 0..PASSES {
@@ -323,22 +401,8 @@ pub fn run_train_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
         bytes.push((q[4] & 0x0F) | ((q[5] & 0x0F) << 4));
     }
     assert_eq!(bytes.len(), CAT_TABLE_BYTES);
-    std::fs::write(&out, &bytes)?;
-
-    let nz: usize = q_slots
-        .iter()
-        .map(|row| row.iter().filter(|&&q| q != 0).count())
-        .sum();
-    println!(
-        "trained MMC1: {} messages, {} eligible slots ({:.1}%), {} non-zero class nibbles -> {} ({} bytes)",
-        samples.len(),
-        eligible_count,
-        eligible_count as f64 * 100.0 / CAT_SLOTS as f64,
-        nz,
-        out.display(),
-        bytes.len()
-    );
-    Ok(())
+    let nz = q_slots.iter().flatten().filter(|&&q| q != 0).count();
+    (bytes, nz, eligible_count)
 }
 
 fn read_samples(
@@ -389,8 +453,10 @@ fn build_cat_sample(
     let cat = match mode {
         SourceMode::Fixed(c) => *c,
         SourceMode::AutoSplitSpamAssassin => {
-            if mail.has_list_post || mail.has_list_id {
+            if mail.has_list_post && (mail.has_list_id || mail.has_thread_headers) {
                 MailCategory::Forums
+            } else if mail.is_auto_submitted || mail.has_list_id {
+                MailCategory::Updates
             } else if mail.has_list_unsubscribe {
                 MailCategory::Promotions
             } else {
@@ -399,39 +465,21 @@ fn build_cat_sample(
         }
     };
 
-    let reply_refs: Vec<&str> = mail.reply_to.iter().map(String::as_str).collect();
     let skip = |w: &str| ignored_words.contains(w);
     let ignore_fn = (!ignored_words.is_empty()).then_some(&skip as &dyn Fn(&str) -> bool);
-    let gm = GuardMessage {
-        subject: &mail.subject,
-        from: &mail.from,
-        reply_to: &reply_refs,
-        text: &mail.text,
-        raw_html: mail.html.as_deref(),
-        has_list_headers: mail.has_list_headers,
-        has_list_id: mail.has_list_id,
-        has_list_post: mail.has_list_post,
-        has_list_unsubscribe: mail.has_list_unsubscribe,
-        is_auto_submitted: mail.is_auto_submitted,
-        has_thread_headers: mail.has_thread_headers,
-        auth: TransportAuth {
-            dmarc_pass: Some(true),
-            author_pass: Some(true),
-            ..TransportAuth::default()
-        },
-        ..GuardMessage::default()
-    };
-    let facts = extract_message_ignoring(&gm, ignore_fn);
+    let facts = mail.with_guard_message(|msg| extract_message_ignoring(msg, ignore_fn));
     let vis = visible_body(facts.html.as_ref(), &mail.text);
-    let base_logits = protocol_and_grammar_logits(
-        &gm,
-        &facts.sender,
-        facts.html.as_ref(),
-        &facts.links,
-        &facts.text,
-        &vis,
-        false,
-    );
+    let base_logits = mail.with_guard_message(|gm| {
+        protocol_and_grammar_logits(
+            gm,
+            &facts.sender,
+            facts.html.as_ref(),
+            &facts.links,
+            &facts.text,
+            &vis,
+            false,
+        )
+    });
     let mut slots = category_word_slots(&mail.subject, &vis, &facts.sender.local, ignore_fn);
     slots.shrink_to_fit();
     let subject_norm: String = mail
@@ -582,33 +630,29 @@ pub fn run_eval_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut total = 0usize;
     let mut correct = 0usize;
 
+    let mut calibration = [[(0usize, 0u64, 0usize); 10]; CAT_COUNT];
+    let mut observe = |expected: MailCategory, raw: &[u8]| {
+        let result = classify_category_eml_with_context(raw, assumed, &trust);
+        let pred = result.category;
+        matrix[expected.index()][pred.index()] += 1;
+        total += 1;
+        correct += usize::from(expected == pred);
+        let bucket =
+            &mut calibration[pred.index()][usize::from(result.confidence_bps / 1000).min(9)];
+        bucket.0 += 1;
+        bucket.1 += u64::from(result.confidence_bps);
+        bucket.2 += usize::from(expected == pred);
+    };
     for (expected, path) in &labeled {
-        each_message(path, &mut |_, raw| {
-            let v = score_eml_with_context(raw, assumed, &trust, None, None);
-            let pred = v.category.category;
-            matrix[expected.index()][pred.index()] += 1;
-            total += 1;
-            if pred == *expected {
-                correct += 1;
-            }
-        })?;
+        each_message(path, &mut |_, raw| observe(*expected, raw))?;
     }
-
     for mbox in &gmail_mboxes {
         each_message(mbox, &mut |_, raw| {
-            let Some(expected) = extract_takeout_category_label(raw) else {
-                return;
-            };
-            let v = score_eml_with_context(raw, assumed, &trust, None, None);
-            let pred = v.category.category;
-            matrix[expected.index()][pred.index()] += 1;
-            total += 1;
-            if pred == expected {
-                correct += 1;
+            if let Some(expected) = extract_takeout_category_label(raw) {
+                observe(expected, raw);
             }
         })?;
     }
-
     if total == 0 {
         println!("No category-labeled messages found.");
         return Ok(());
@@ -664,6 +708,16 @@ pub fn run_eval_category(cli_args: &[String]) -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // Top-label calibration, in ten confidence bins per predicted class.
+    let error: f64 = calibration
+        .iter()
+        .flatten()
+        .map(|&(_, confidence, hits)| (confidence as f64 / 10_000.0 - hits as f64).abs())
+        .sum();
+    println!(
+        "Class-conditional calibration error: {:.2}%",
+        100.0 * error / total as f64
+    );
     print!("\n{:12}", "True \\ Pred");
     for c in MailCategory::ALL {
         print!(" {:>10}", c.as_str());

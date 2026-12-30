@@ -72,6 +72,7 @@ jobs:
           pnpm -r test
           cargo build --release -p mailmodel-ffi
           python3 -m unittest discover -s python/mailmodel/tests -v
+          python3 scripts/check_sdk_parity.py
 
   publish-npm:
     name: Publish TypeScript SDK to npm

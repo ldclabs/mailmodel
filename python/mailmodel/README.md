@@ -1,6 +1,6 @@
 # mailmodel-sdk (`mailmodel`) Python SDK
 
-Zero-dependency Python SDK for **`mailmodel`** — a compact statistical (`DMG4` + `MMC1`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine written in Rust.
+Zero-dependency Python SDK for **`mailmodel`** — a compact statistical (`DMG5` + `MMC2`) and heuristic email spam, phishing, BEC lookalike, single-pass HTML sanitization, CRDT online learning, and **6-way Gmail-style inbox categorization** engine written in Rust.
 
 - **Zero runtime dependencies**: Uses Python's standard-library `ctypes` over the bundled `libmailmodel` native shared library (`py3-none-<platform>` wheel — compatible across **Python 3.10 through 3.15+**, free-threaded Python, and PyPy without CPython C-API version lock-in).
 - **Automatic GIL release**: Every native scoring, `.eml` parsing, and HTML sanitization call releases the Python GIL automatically, scaling linearly across multi-threaded FastAPI, Gunicorn, Celery, or `asyncio.to_thread` workers.
@@ -139,12 +139,30 @@ restored = mailmodel.OnlineLearner(seed="mailbox-secret-salt", state=json.loads(
 
 ---
 
+## Reuse contact lists and native state
+
+```python
+with mailmodel.Scorer(known_correspondents=["sam@example.org"]) as scorer:
+    result = scorer.score_eml(raw_bytes)
+
+with mailmodel.OnlineLearner(seed="mailbox-specific-seed") as session:
+    session.record_feedback("msg-1", "spam", msg)
+    snapshot = session.to_dict()
+```
+
+Calls sharing a session are serialized. Independent sessions can run in parallel.
+`feedback` returns a detached snapshot. Use `record_feedback` to skip serializing
+it on each vote. JSON identifiers are decimal strings. Exact older integer IDs
+can be loaded. The journal retains up to 1,024 votes, with explicit decisions
+taking priority. Only the most recent 256 provide per-message overrides.
+`reset_learned()` preserves the alias profiles and starts a new epoch.
+
 ## Return Schema (`GuardVerdict`)
 
 ```python
 {
     "v": 1,
-    "engine_rev": 5,
+    "engine_rev": 6,
     "body_evaluated": True,
     "phishing": {
         "level": "none" | "low" | "medium" | "high",

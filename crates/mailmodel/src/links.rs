@@ -437,7 +437,7 @@ pub fn normalize_email_address(raw: &str) -> Option<String> {
     if !domain.contains('.') && !is_ip_literal(&domain) {
         return None;
     }
-    Some(format!("{}:{domain}", local.to_ascii_lowercase()).replacen(':', "@", 1))
+    Some(format!("{}@{domain}", local.to_ascii_lowercase()))
 }
 
 fn extract_first_email_token(text: &str) -> Option<&str> {

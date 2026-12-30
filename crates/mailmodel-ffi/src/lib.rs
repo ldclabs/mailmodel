@@ -14,6 +14,7 @@ use mail_model::{
 use serde::{Deserialize, Serialize};
 use std::alloc::{Layout, alloc, dealloc};
 use std::slice;
+use zeroize::Zeroize;
 
 /// Opaque length-prefixed UTF-8 JSON buffer returned across the FFI boundary.
 pub struct FfiBuf {
@@ -84,14 +85,48 @@ struct OnlineFeedbackReq {
     message_id: String,
     #[serde(default)]
     label: Option<FeedbackLabel>,
-    #[serde(default = "default_now_days", alias = "nowDays")]
-    now_days: u16,
+    #[serde(default, alias = "nowDays")]
+    now_days: Option<u16>,
     #[serde(default)]
     message: Option<MessageInput>,
 }
 
-fn default_now_days() -> u16 {
-    20_818
+fn today(day: Option<u16>) -> Result<u16, &'static str> {
+    if let Some(day) = day {
+        return Ok(day);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err("WASM host must supply now_days")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "system clock predates Unix epoch")?
+            .as_secs();
+        u16::try_from(secs / 86_400).map_err(|_| "day counter out of range")
+    }
+}
+
+fn feedback(
+    state: &mut MailGuardStateV1,
+    salt: &[u8; 16],
+    id: &str,
+    label: Option<FeedbackLabel>,
+    day: u16,
+    input: &MessageInput,
+) {
+    input.with_guard_message(|gm| {
+        let extracted = extract_message(gm);
+        let sketch = extract_online_sketch(salt, &extracted);
+        if state.apply_feedback(salt, id, day, label, &sketch)
+            && matches!(label, Some(FeedbackLabel::NotSpam | FeedbackLabel::Allowed))
+            && let Some(rcpt) = gm.rcpt_to
+        {
+            state.record_approved_alias_domain(salt, rcpt, &extracted.sender.registrable);
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -219,6 +254,42 @@ pub unsafe extern "C" fn mailmodel_score_eml(
     FfiBuf::ok_json(&verdict)
 }
 
+/// Classify either structured JSON or an EML with JSON options.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mailmodel_classify(
+    ptr: *const u8,
+    len: usize,
+    eml: *const u8,
+    eml_len: usize,
+    is_raw: u32,
+) -> *mut FfiBuf {
+    let bytes = match unsafe { bytes_arg(ptr, len) } {
+        Ok(b) => b,
+        Err(e) => return FfiBuf::err_msg(e),
+    };
+    if is_raw == 0 {
+        match serde_json::from_slice(bytes) {
+            Ok(input) => FfiBuf::ok_json(&mail_model::classify_category(&input)),
+            Err(err) => FfiBuf::err_msg(err.to_string()),
+        }
+    } else {
+        let raw = match unsafe { bytes_arg(eml, eml_len) } {
+            Ok(b) => b,
+            Err(e) => return FfiBuf::err_msg(e),
+        };
+        let opts: EmlOptions = match serde_json::from_slice(bytes) {
+            Ok(opts) => opts,
+            Err(err) => return FfiBuf::err_msg(err.to_string()),
+        };
+        let trust = TrustContext::from_lists(&opts.trusted_senders, &opts.known_correspondents);
+        FfiBuf::ok_json(&mail_model::classify_category_eml_with_context(
+            raw,
+            opts.default_auth,
+            &trust,
+        ))
+    }
+}
+
 /// Sanitize HTML (`{"html": "...", "allow_remote_images": false}`) and return safe HTML + facts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mailmodel_sanitize_html(ptr: *const u8, len: usize) -> *mut FfiBuf {
@@ -266,15 +337,12 @@ pub unsafe extern "C" fn mailmodel_online_evaluate(
     };
     let salt = derive_guard_salt(req.seed.as_bytes());
     let state = req.state.unwrap_or_default();
+    if let Err(err) = state.validate() {
+        return FfiBuf::err_msg(err);
+    }
     let verdict = if !eml_bytes.is_empty() {
         let opts = req.options.unwrap_or_default();
-        let mut trust = TrustContext::new();
-        for s in &opts.trusted_senders {
-            trust.add_trusted_sender(s);
-        }
-        for c in &opts.known_correspondents {
-            trust.add_correspondent(c);
-        }
+        let trust = TrustContext::from_lists(&opts.trusted_senders, &opts.known_correspondents);
         score_eml_with_context(
             eml_bytes,
             opts.default_auth,
@@ -312,23 +380,26 @@ pub unsafe extern "C" fn mailmodel_online_feedback(
     };
     let salt = derive_guard_salt(req.seed.as_bytes());
     let mut state = req.state.unwrap_or_default();
+    if let Err(err) = state.validate() {
+        return FfiBuf::err_msg(err);
+    }
     let msg_input = if !eml_bytes.is_empty() {
         parse_eml(eml_bytes, AssumedAuth::None).message
     } else {
         req.message.unwrap_or_default()
     };
-    let sketch = msg_input.with_guard_message(|gm| {
-        let extracted = extract_message(gm);
-        if matches!(
-            req.label,
-            Some(FeedbackLabel::NotSpam | FeedbackLabel::Allowed)
-        ) && let Some(rcpt) = gm.rcpt_to
-        {
-            state.record_approved_alias_domain(&salt, rcpt, &extracted.sender.registrable);
-        }
-        extract_online_sketch(&salt, &extracted)
-    });
-    state.apply_feedback(&salt, &req.message_id, req.now_days, req.label, &sketch);
+    let day = match today(req.now_days) {
+        Ok(day) => day,
+        Err(e) => return FfiBuf::err_msg(e),
+    };
+    feedback(
+        &mut state,
+        &salt,
+        &req.message_id,
+        req.label,
+        day,
+        &msg_input,
+    );
     FfiBuf::ok_json(&state)
 }
 
@@ -343,6 +414,173 @@ pub unsafe extern "C" fn mailmodel_online_merge(ptr: *const u8, len: usize) -> *
         Ok(v) => v,
         Err(e) => return FfiBuf::err_msg(format!("invalid OnlineMergeReq JSON: {e}")),
     };
+    if let Err(err) = req.left.validate().and_then(|_| req.right.validate()) {
+        return FfiBuf::err_msg(err);
+    }
     req.left.merge_crdt(&req.right);
     FfiBuf::ok_json(&req.left)
+}
+
+/// A handle belongs to a single SDK instance. Hosts serialize calls per handle.
+#[derive(Default)]
+pub struct Session {
+    trust: TrustContext,
+    salt: Option<[u8; 16]>,
+    state: Option<MailGuardStateV1>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.salt.zeroize();
+        self.state.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Init,
+    Score,
+    Eml,
+    Feedback,
+    Merge,
+    Export,
+    Reset,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    op: Operation,
+    seed: Option<String>,
+    options: Option<EmlOptions>,
+    message: Option<MessageInput>,
+    message_id: Option<String>,
+    label: Option<FeedbackLabel>,
+    now_days: Option<u16>,
+    state: Option<MailGuardStateV1>,
+    #[serde(default)]
+    skip_export: bool,
+}
+
+impl Session {
+    fn run(&mut self, mut req: Request, raw: &[u8]) -> Result<*mut FfiBuf, &'static str> {
+        if let Some(state) = &req.state {
+            state.validate()?;
+        }
+        let opts = req.options.unwrap_or_default();
+        match req.op {
+            Operation::Init => {
+                let salt = req.seed.as_ref().map(|s| derive_guard_salt(s.as_bytes()));
+                req.seed.zeroize();
+                *self = Self {
+                    trust: TrustContext::from_lists(
+                        &opts.trusted_senders,
+                        &opts.known_correspondents,
+                    ),
+                    salt,
+                    state: req.state,
+                };
+                return Ok(FfiBuf::ok_json(&()));
+            }
+            Operation::Score | Operation::Eml => {
+                let online = self.state.as_ref().zip(self.salt.as_ref());
+                let id = req.message_id.as_deref();
+                let (trusted, known) = if let Some(msg) = &req.message {
+                    (&msg.trusted_senders, &msg.known_correspondents)
+                } else {
+                    (&opts.trusted_senders, &opts.known_correspondents)
+                };
+                let mut extended;
+                let trust = if trusted.is_empty() && known.is_empty() {
+                    &self.trust
+                } else {
+                    extended = self.trust.clone();
+                    for entry in trusted {
+                        extended.add_trusted_sender(entry);
+                    }
+                    for entry in known {
+                        extended.add_correspondent(entry);
+                    }
+                    &extended
+                };
+                let verdict = if matches!(req.op, Operation::Eml) {
+                    score_eml_with_context(raw, opts.default_auth, trust, online, id)
+                } else {
+                    req.message
+                        .ok_or("message required")?
+                        .with_guard_message(|m| mail_model::evaluate(m, trust, online, id))
+                };
+                return Ok(FfiBuf::ok_json(&verdict));
+            }
+            Operation::Feedback => {
+                let salt = self.salt.as_ref().ok_or("learner required")?;
+                let input = req.message.ok_or("message required")?;
+                let id = req.message_id.as_deref().ok_or("message_id required")?;
+                let day = today(req.now_days)?;
+                feedback(
+                    self.state.get_or_insert_default(),
+                    salt,
+                    id,
+                    req.label,
+                    day,
+                    &input,
+                );
+            }
+            Operation::Merge => {
+                let rhs = req.state.ok_or("state required")?;
+                self.state.get_or_insert_default().merge_crdt(&rhs);
+            }
+            Operation::Reset => self.state.get_or_insert_default().reset_learned(),
+            Operation::Export => {}
+        }
+        Ok(if req.skip_export {
+            FfiBuf::ok_json(&())
+        } else {
+            FfiBuf::ok_json(&self.state)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mailmodel_session_new() -> *mut Session {
+    Box::into_raw(Box::default())
+}
+
+/// # Safety
+/// Use a live handle exclusively for this call and readable buffers of the specified lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mailmodel_session_call(
+    handle: *mut Session,
+    req_ptr: *const u8,
+    req_len: usize,
+    eml_ptr: *const u8,
+    eml_len: usize,
+) -> *mut FfiBuf {
+    let Some(session) = (unsafe { handle.as_mut() }) else {
+        return FfiBuf::err_msg("closed session");
+    };
+    let req = match unsafe { bytes_arg(req_ptr, req_len) } {
+        Ok(r) => r,
+        Err(e) => return FfiBuf::err_msg(e),
+    };
+    let eml = match unsafe { bytes_arg(eml_ptr, eml_len) } {
+        Ok(r) => r,
+        Err(e) => return FfiBuf::err_msg(e),
+    };
+    let request = match serde_json::from_slice(req) {
+        Ok(r) => r,
+        Err(e) => return FfiBuf::err_msg(format!("invalid session request: {e}")),
+    };
+    session.run(request, eml).unwrap_or_else(FfiBuf::err_msg)
+}
+
+/// # Safety
+/// The handle must come from mailmodel_session_new and may only be freed once, outside any call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mailmodel_session_free(handle: *mut Session) {
+    if !handle.is_null() {
+        unsafe {
+            drop(Box::from_raw(handle));
+        }
+    }
 }

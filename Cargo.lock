@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,8 +259,9 @@ dependencies = [
 
 [[package]]
 name = "mail_model"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "aho-corasick",
  "icu_normalizer",
  "idna",
  "mail-parser",
@@ -263,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "mailmodel-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mail_model",
  "serde_json",
@@ -271,11 +281,12 @@ dependencies = [
 
 [[package]]
 name = "mailmodel-ffi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mail_model",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

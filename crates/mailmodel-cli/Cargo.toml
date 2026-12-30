@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "CLI for scoring messages, running benchmarks, and training mailmodel DMG3 weights"
+description = "CLI for scoring messages, running benchmarks, and training mailmodel DMG5 weights"
 publish = false
 
 [[bin]]

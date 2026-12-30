@@ -4,12 +4,12 @@
 
 **`mailmodel`** is a compact, zero-network statistical and heuristic email security, anti-phishing, BEC lookalike, HTML sanitization, personalized spam, and **6-way Gmail-style inbox categorization** model implemented in pure Rust, with byte-for-byte identical **Rust**, **TypeScript / WebAssembly**, and **Python** packages.
 
-- **Tiny & fast**: Embedded `DMG4` dual-head 4-bit spam model (**256.4 KiB**, `spam_words.bin`, `262,144` packed dual-head 4-bit slots) + `MMC1` 6-class category model (**48.1 KiB**, `category_words.bin`, `16,384` 6-class 4-bit slots) total **~304.5 KiB**—holding only hashed LUT indices and calibration floats, with zero plaintext words or addresses. Median evaluation latency is **~0.2–0.6 ms** per email (MIME parsing + HTML sanitization + phishing + spam + 6-way inbox category included).
+- **Tiny & fast**: Embedded `DMG5` dual-head 4-bit spam model (**256.4 KiB**, `spam_words.bin`, `262,144` packed dual-head 4-bit slots) + `MMC2` 6-class category model (**48.1 KiB**, `category_words.bin`, `16,384` 6-class 4-bit slots) total **~304.5 KiB**—holding only hashed LUT indices and calibration floats, with zero plaintext words or addresses. Median evaluation latency is **~0.2–0.6 ms** per email (MIME parsing + HTML sanitization + phishing + spam + 6-way inbox category included).
 - **Zero network calls & zero runtime dependencies**: Works offline inside desktop/mobile mail clients, SMTP milters, Cloudflare Email Workers, browsers, FastAPI backends, and AI mail-agent sandboxes.
 - **Three-track architecture (unlike single-probability spam filters)**:
   - **Track 1 (`phishing`)**: Deterministic high-precision detection for deceptive anchor mismatches (unwrapping Proofpoint, Safe Links, AWS SES `/L0/`, and redirect chains), UTS #39 confusable & BEC cousin domains (`acme-billing.com` vs `acme.com`), brand & mail-provider impersonation, cloud-storage phishing pages, password-locked archive lures, zero-link inline QR 2FA phishing ("quishing"), embedded HTML forms, and risky double-extension attachments.
-  - **Track 2 (`spam`)**: `DMG4` dual-head 4-bit statistical model (`180,224` unigrams + `49,152` adjacent bigrams + `32,768` Top-8 cross-paragraph witness pairs + `32` collision-free document-level dense structural weights + 28-word opening lead-paragraph excess + 24-word sliding-window burst excess, refined via anchored asymmetric-FP discrete coordinate descent), **domain-self-consistent transactional guardrails** (protecting legitimate verification codes, receipts, and e-invoices from unknown startups), and an optional **CRDT per-mailbox online learner** (`OnlineLearner`).
-  - **Track 3 (`category`)**: Six-way Gmail-style inbox categorization (`primary`, `purchases`, `social`, `updates`, `forums`, `promotions`) combining RFC 2369/2919/3834 protocol invariants (`List-Post: <mailto:...>`, `List-Id`, `List-Unsubscribe`, `Auto-Submitted`), sender/domain taxonomy, multilingual structural grammars, and the `MMC1` 6-class residual word/bigram model.
+  - **Track 2 (`spam`)**: `DMG5` dual-head 4-bit statistical model (`180,224` unigrams + `49,152` adjacent bigrams + `32,768` Top-8 cross-paragraph witness pairs + `32` collision-free document-level dense structural weights + 28-word opening lead-paragraph excess + 24-word sliding-window burst excess, refined via anchored asymmetric-FP discrete coordinate descent), **domain-self-consistent transactional guardrails** (protecting legitimate verification codes, receipts, and e-invoices from unknown startups), and an optional **CRDT per-mailbox online learner** (`OnlineLearner`).
+  - **Track 3 (`category`)**: Six-way Gmail-style inbox categorization (`primary`, `purchases`, `social`, `updates`, `forums`, `promotions`) combining RFC 2369/2919/3834 protocol invariants (`List-Post: <mailto:...>`, `List-Id`, `List-Unsubscribe`, `Auto-Submitted`), sender/domain taxonomy, multilingual structural grammars, and the `MMC2` 6-class residual word/bigram model.
 - **Secure by default & AI-agent ready**: Unverified `From:` headers never receive built-in brand trust; `score_eml` parses topmost RFC 5322 `Authentication-Results` and external `Received` hops directly; single-pass HTML sanitization strips hidden prompt-injection / preview text and scripts.
 
 ---
@@ -133,30 +133,46 @@ cargo run -p mailmodel-cli --profile fast -- eval \
   --sent tests/fixtures/sent \
   --auth pass
 
-# Reproducibly train crates/mailmodel/src/spam_words.bin (DMG4) from public mail corpora
-cargo run -p mailmodel-cli --profile fast -- train \
-  --ham /path/to/public-ham-lists --ham /path/to/mit-templates --weight 3 \
-  --spam /path/to/public-spam-2024 --spam /path/to/public-spam-2025 \
-  --ignore archive_owner_token \
-  --out crates/mailmodel/src/spam_words.bin
-
-# Reproducibly train crates/mailmodel/src/category_words.bin (MMC1 6-way inbox categories)
-cargo run -p mailmodel-cli --profile fast -- train-category \
-  --auto-split-ham /path/to/public-ham \
-  --purchases /path/to/mit-shop-templates --weight 4 \
-  --updates /path/to/apache-mit-updates --weight 3 \
-  --forums /path/to/public-mailing-lists \
-  --promotions /path/to/mit-newsletter-templates --weight 2 \
-  --out crates/mailmodel/src/category_words.bin
+# Build both model candidates twice and check byte-for-byte reproducibility.
+cargo build --profile fast -p mailmodel-cli
+python3 scripts/train_public.py /path/to/public-corpora /tmp/mailmodel-candidates
+cmp /tmp/mailmodel-candidates/spam_words.bin crates/mailmodel/src/spam_words.bin
+cmp /tmp/mailmodel-candidates/category_words.bin crates/mailmodel/src/category_words.bin
 ```
+
+Use a fresh output directory. The script supplies the exact source order and weights.
+The corpus root needs the five Apache mboxes in `apache/`, decoded archives under
+`extracted/{spamassassin,untroubled}/`, and multilingual templates under `rendered/`.
+Training uses the public inputs listed below. Private exports stay local to
+`eval` and `eval-category`. The SDK and `score` default to `none` for missing
+authentication. Archive evaluations default to `pass`. Use `--auth none` to
+measure the SDK default and omit `--sent` to measure a cold mailbox.
 
 ### Public Training Sources (`spam_words.bin` & `category_words.bin`)
 
-`crates/mailmodel/src/spam_words.bin` (`262,560` bytes, `DMG4`) and `crates/mailmodel/src/category_words.bin` (`49,272` bytes, `MMC1`) are trained exclusively on public and permissively licensed corpora (byte-for-byte deterministic across runs):
+`crates/mailmodel/src/spam_words.bin` (`262,560` bytes, `DMG5`) and `crates/mailmodel/src/category_words.bin` (`49,272` bytes, `MMC2`) are trained exclusively on public and permissively licensed corpora (byte-for-byte deterministic across runs):
 
 - **Public mailing lists & corpora**: Apache Software Foundation public mailing-list archives (`announce`, `airflow-dev`, `flink-issues`, `superset-notifications`, `tomcat-users`), SpamAssassin Public Corpus (`easy_ham`, `easy_ham_2`, `hard_ham`), and Bruce Guenter's Untroubled public spam archive (`2024` through `2026-09`).
 - **Permissive multilingual transactional & newsletter templates**: Keycloak (Apache-2.0), Gitea (MIT, 27 locales), Shopware (MIT, 41 e-commerce suites), and Ghost (MIT, 63 newsletter/member locales).
-- **Held-out public evaluation sets**: Discourse (GPL-2.0, held out), Mastodon (AGPL-3.0, held out), and Untroubled `2026-10..12` (`2,621` held-out spam messages: **84.43% caught / 80.43% folded**, `0 / 3,494` held-out ham folded, **0.12%** false-fold rate on a 23,080-message real personal mailbox benchmark, and **91.8% Social F1 / 92.9% Forums F1 / 65.7% 6-class Macro-F1** across 22,593 ground-truth `X-Gmail-Labels` messages without training on private mail).
+- The [original synthetic category corpus](training/category/README.md) contributes 50 public Apache-2.0 examples. Shopware and Ghost templates are labeled by purpose. MMC2 fits confidence temperatures on predictions from three source-grouped folds, then refits the classification weights on all 11,867 examples.
+- DMG5 uses 54,697 public examples. It adds four-letter prefix and suffix features and counts each hashed witness pair once per document. The two embedded tables retain their original sizes.
+
+### Evaluation on v0.2.1
+
+Discourse and Mastodon templates and the October–December 2026 Untroubled archive are excluded from training. These are regression benchmarks used to compare candidates. A fresh time split will be needed to estimate future performance.
+
+| Missing authentication | Public spam caught | Public spam folded | Public ham folded |
+| --- | ---: | ---: | ---: |
+| `none` | 2,283 / 2,621 | 2,189 / 2,621 | 0 / 3,494 |
+| `pass` | 2,227 / 2,621 | 2,114 / 2,621 | 0 / 3,494 |
+
+Caught means a warning or spam fold. One public ham message received a warning in each configuration. The 41 repository ham fixtures have zero warnings or folds. In a separate local archive evaluation, the six-class accuracy was 70.71% and macro-F1 was 66.73% with sent history. Results depend on the mailbox and its labels.
+
+### Batch scoring and online state
+
+Reuse Rust `TrustContext`, TypeScript `Scorer`, or Python `Scorer` for long contact lists. The language bindings keep a Rust session per instance. Close it when finished. For bulk feedback, `recordFeedback` and `record_feedback` skip the snapshot export.
+
+JSON state now encodes 64-bit IDs as decimal strings. Exact legacy integer snapshots can still be imported. JavaScript numbers already rounded by an older SDK cannot be recovered. Upgrade all replicas before writing new snapshots. The journal retains up to 1,024 votes per reset epoch, prioritizing explicit decisions over passive delivery. The most recent 256 supply direct message overrides. Older retained votes carry fewer feature keys. Legacy totals predating the journal are preserved as a separate base. Use an independent, stable seed for each mailbox.
 
 ---
 
@@ -166,6 +182,7 @@ cargo run -p mailmodel-cli --profile fast -- train-category \
 make build   # Build WASM + native FFI library + TypeScript dist
 make test    # Run consistency checks + Rust + TypeScript + Python 76-fixture conformance tests
 make lint    # Run rustfmt, clippy (-D warnings), and manifest consistency checks
+python3 scripts/bench_sdk.py   # Local SDK timings on synthetic mail after make build
 ```
 
 ## License

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import copy
 import ctypes
 import json
 import pathlib
 import sys
+import threading
+import weakref
 from typing import Any, Literal, Mapping, Sequence, TypedDict
 
 __all__ = [
@@ -16,6 +17,7 @@ __all__ = [
     "CategoryAssessment",
     "GuardVerdict",
     "SanitizedHtml",
+    "Scorer",
     "OnlineLearner",
     "engine_version",
     "has_phishing_warning",
@@ -27,7 +29,7 @@ __all__ = [
 ]
 
 VERDICT_VERSION = 1
-ENGINE_REV = 5
+ENGINE_REV = 6
 
 MailCategory = Literal[
     "primary",
@@ -174,24 +176,19 @@ class _Lib:
         lib.mailmodel_sanitize_html.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         lib.mailmodel_sanitize_html.restype = ctypes.c_void_p
 
-        lib.mailmodel_online_evaluate.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
+        lib.mailmodel_classify.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32,
         ]
-        lib.mailmodel_online_evaluate.restype = ctypes.c_void_p
-
-        lib.mailmodel_online_feedback.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
+        lib.mailmodel_classify.restype = ctypes.c_void_p
+        lib.mailmodel_session_new.argtypes = []
+        lib.mailmodel_session_new.restype = ctypes.c_void_p
+        lib.mailmodel_session_free.argtypes = [ctypes.c_void_p]
+        lib.mailmodel_session_free.restype = None
+        lib.mailmodel_session_call.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t,
         ]
-        lib.mailmodel_online_feedback.restype = ctypes.c_void_p
-
-        lib.mailmodel_online_merge.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-        lib.mailmodel_online_merge.restype = ctypes.c_void_p
+        lib.mailmodel_session_call.restype = ctypes.c_void_p
 
         cls._instance = lib
         return lib
@@ -272,7 +269,13 @@ def classify_category(
     message: Mapping[str, Any] | None = None, **kwargs: Any
 ) -> CategoryAssessment:
     """Classify a structured email into one of the 6 Gmail-style inbox categories."""
-    return score(message, **kwargs)["category"]
+    lib = _Lib.get()
+    data = dict(message or {})
+    if "from_" in kwargs:
+        kwargs["from"] = kwargs.pop("from_")
+    data.update(kwargs)
+    raw = json.dumps(data, ensure_ascii=False).encode()
+    return _read_buf(lib, lib.mailmodel_classify(raw, len(raw), None, 0, 0))
 
 
 def classify_category_eml(
@@ -283,12 +286,13 @@ def classify_category_eml(
     known_correspondents: Sequence[str] = (),
 ) -> CategoryAssessment:
     """Classify raw RFC 5322 `.eml` bytes into one of the 6 Gmail-style inbox categories."""
-    return score_eml(
-        raw_eml,
-        default_auth=default_auth,
-        trusted_senders=trusted_senders,
-        known_correspondents=known_correspondents,
-    )["category"]
+    lib = _Lib.get()
+    raw = _to_bytes(raw_eml)
+    opts = json.dumps({
+        "default_auth": default_auth, "trusted_senders": list(trusted_senders),
+        "known_correspondents": list(known_correspondents),
+    }, ensure_ascii=False).encode()
+    return _read_buf(lib, lib.mailmodel_classify(opts, len(opts), raw, len(raw), 1))
 
 
 def sanitize_html(html: str, *, allow_remote_images: bool = False) -> SanitizedHtml:
@@ -301,101 +305,103 @@ def sanitize_html(html: str, *, allow_remote_images: bool = False) -> SanitizedH
     return _read_buf(lib, lib.mailmodel_sanitize_html(req, len(req)))
 
 
-class OnlineLearner:
-    """Per-mailbox CRDT online spam learner and dedicated privacy-alias profile."""
+class Scorer:
+    """Reusable Rust scoring context. Contact lists are indexed once."""
 
     def __init__(
-        self,
-        *,
-        seed: str = "mailmodel-default-seed",
-        state: dict[str, Any] | None = None,
+        self, *, trusted_senders: Sequence[str] = (),
+        known_correspondents: Sequence[str] = (),
+        _seed: str | None = None, _state: Mapping[str, Any] | None = None,
     ) -> None:
-        self.seed = seed
-        self.state: dict[str, Any] | None = copy.deepcopy(state)
+        self._lib = _Lib.get()
+        self._lock = threading.Lock()
+        self._handle = self._lib.mailmodel_session_new()
+        if not self._handle:
+            raise MemoryError("mailmodel session allocation failed")
+        self._free = weakref.finalize(self, self._lib.mailmodel_session_free, self._handle)
+        try:
+            self._call("init", seed=_seed, state=_state, options={
+                "trusted_senders": list(trusted_senders),
+                "known_correspondents": list(known_correspondents),
+            })
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release the Rust handle. Repeated calls are harmless."""
+        with self._lock:
+            self._free()
+
+    def _call(self, op: str, eml: bytes = b"", **kwargs: Any) -> Any:
+        req = json.dumps({"op": op, **kwargs}, ensure_ascii=False, separators=(",", ":")).encode()
+        # ctypes releases the GIL. The handle is exclusively borrowed by Rust
+        # until the call returns. Other mailbox instances can run in parallel.
+        with self._lock:
+            if not self._free.alive:
+                raise RuntimeError("mailmodel session is closed")
+            buf = self._lib.mailmodel_session_call(self._handle, req, len(req), eml, len(eml))
+        return _read_buf(self._lib, buf)
 
     def score(
-        self,
-        message: Mapping[str, Any],
-        *,
-        message_id: str | None = None,
+        self, message: Mapping[str, Any], *, message_id: str | None = None,
     ) -> GuardVerdict:
-        lib = _Lib.get()
-        req = json.dumps(
-            {
-                "seed": self.seed,
-                "state": self.state,
-                "message_id": message_id,
-                "message": dict(message),
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        return _read_buf(lib, lib.mailmodel_online_evaluate(req, len(req), None, 0))
+        return self._call("score", message=dict(message), message_id=message_id)
 
     def score_eml(
-        self,
-        raw_eml: bytes | bytearray | memoryview | str,
-        *,
-        default_auth: str = "none",
-        trusted_senders: Sequence[str] = (),
-        known_correspondents: Sequence[str] = (),
-        message_id: str | None = None,
+        self, raw_eml: bytes | bytearray | memoryview | str, *,
+        default_auth: str = "none", trusted_senders: Sequence[str] = (),
+        known_correspondents: Sequence[str] = (), message_id: str | None = None,
     ) -> GuardVerdict:
-        lib = _Lib.get()
-        eml_bytes = _to_bytes(raw_eml)
-        req = json.dumps(
-            {
-                "seed": self.seed,
-                "state": self.state,
-                "message_id": message_id,
-                "options": {
-                    "default_auth": default_auth,
-                    "trusted_senders": list(trusted_senders),
-                    "known_correspondents": list(known_correspondents),
-                },
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        return _read_buf(
-            lib,
-            lib.mailmodel_online_evaluate(req, len(req), eml_bytes, len(eml_bytes)),
-        )
+        return self._call("eml", _to_bytes(raw_eml), message_id=message_id, options={
+            "default_auth": default_auth,
+            "trusted_senders": list(trusted_senders),
+            "known_correspondents": list(known_correspondents),
+        })
+
+
+class OnlineLearner(Scorer):
+    """Thread-safe persistent learner. Returned snapshots are detached copies."""
+
+    def __init__(
+        self, *, seed: str = "mailmodel-default-seed",
+        state: dict[str, Any] | None = None,
+        trusted_senders: Sequence[str] = (), known_correspondents: Sequence[str] = (),
+    ) -> None:
+        self.seed = seed
+        super().__init__(trusted_senders=trusted_senders, known_correspondents=known_correspondents,
+                         _seed=seed, _state=state)
+
+    @property
+    def state(self) -> dict[str, Any] | None:
+        return self.to_dict()
 
     def feedback(
-        self,
-        message_id: str,
-        label: str | None,
-        message: Mapping[str, Any],
-        *,
-        now_days: int = 20_818,
+        self, message_id: str, label: str | None, message: Mapping[str, Any], *,
+        now_days: int | None = None,
     ) -> dict[str, Any]:
-        lib = _Lib.get()
-        req = json.dumps(
-            {
-                "seed": self.seed,
-                "state": self.state,
-                "message_id": message_id,
-                "label": label,
-                "now_days": now_days,
-                "message": dict(message),
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        self.state = _read_buf(
-            lib, lib.mailmodel_online_feedback(req, len(req), None, 0)
-        )
-        return self.state
+        return self._call("feedback", message_id=message_id, label=label,
+                          message=dict(message), now_days=now_days)
+
+    def record_feedback(
+        self, message_id: str, label: str | None, message: Mapping[str, Any], *,
+        now_days: int | None = None,
+    ) -> None:
+        """Record a vote without serializing a snapshot for each message."""
+        self._call("feedback", message_id=message_id, label=label, message=dict(message),
+                   now_days=now_days, skip_export=True)
 
     def merge(self, other_state: Mapping[str, Any]) -> dict[str, Any]:
-        if self.state is None:
-            self.state = copy.deepcopy(dict(other_state))
-            return self.state
-        lib = _Lib.get()
-        req = json.dumps(
-            {"left": self.state, "right": dict(other_state)},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        self.state = _read_buf(lib, lib.mailmodel_online_merge(req, len(req)))
-        return self.state
+        return self._call("merge", state=dict(other_state))
+
+    def reset_learned(self) -> None:
+        self._call("reset", skip_export=True)
 
     def to_dict(self) -> dict[str, Any] | None:
-        return copy.deepcopy(self.state)
+        return self._call("export")

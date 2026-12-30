@@ -1,4 +1,4 @@
-//! Two-head `DMG4` statistical spam model with `2^18 = 262,144` packed 4-bit dual-head slots,
+//! Two-head `DMG5` statistical spam model with `2^18 = 262,144` packed 4-bit dual-head slots,
 //! Top-8 cross-paragraph witness qualification pairs, 28-word lead-paragraph positional salience,
 //! 24-word sliding-window burst pooling, and 32 collision-free document-level dense structural
 //! weights, learned exclusively from public mail corpora via asymmetric quantized coordinate descent.
@@ -29,7 +29,7 @@ pub const WITNESS_SLOTS: usize = SLOTS - WITNESS_START;
 pub const TOP_WITNESSES: usize = 8;
 
 /// 4-byte format tag at the beginning of `spam_words.bin`.
-pub const TABLE_MAGIC: [u8; 4] = *b"DMG4";
+pub const TABLE_MAGIC: [u8; 4] = *b"DMG5";
 
 /// Number of collision-free, length-invariant document-level dense features per head.
 pub const DENSE_LEN: usize = 32;
@@ -72,7 +72,7 @@ pub const BULK_FOLD_FROM: f32 = 9.3;
 
 /// For direct image-free solicitations, Head 0 must clear `DIRECT_FOLD_FROM` and Head 1 `DIRECT_BULK_FROM`.
 pub const DIRECT_FOLD_FROM: f32 = 5.8;
-const DIRECT_BULK_FROM: f32 = 4.8;
+pub const DIRECT_BULK_FROM: f32 = 4.8;
 
 /// High-assurance ceiling above which even a domain-self-consistent unknown sender is folded
 /// when both heads strongly agree the prose is blatant spam.
@@ -87,12 +87,12 @@ pub const MAX_BODY_PAIR_WORDS: usize = 384;
 /// Extract ordered informative body unigram slots (up to 512) before deduplication, used by
 /// [`lead_unigram_score_with`] and [`window_burst_excess_with`].
 pub fn body_unigram_slots_ignoring(
-    body: &[String],
+    body: &[impl AsRef<str>],
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<u32> {
     let keep = |word: &str| says_something(word) && !ignore.is_some_and(|skip| skip(word));
     body.iter()
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .filter(|w| keep(w))
         .take(512)
         .map(|w| slot(w, false))
@@ -101,16 +101,20 @@ pub fn body_unigram_slots_ignoring(
 
 /// Extract sorted, deduplicated unigram and adjacent-bigram slots from subject and body tokens.
 pub fn word_slots_ignoring(
-    subject: &[String],
-    body: &[String],
+    subject: &[impl AsRef<str>],
+    body: &[impl AsRef<str>],
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<u32> {
     let keep = |word: &str| says_something(word) && !ignore.is_some_and(|skip| skip(word));
     let mut slots = Vec::with_capacity(subject.len() * 2 + body.len().min(384) * 2 + 16);
 
     let mut prev_subj: Option<&str> = None;
-    for word in subject.iter().map(String::as_str).filter(|w| keep(w)) {
+    for word in subject.iter().map(AsRef::as_ref).filter(|w| keep(w)) {
         slots.push(slot(word, true));
+        if let Some([start, end]) = word_affixes(word) {
+            slots.push(meta_slot(b"pre:", start));
+            slots.push(meta_slot(b"suf:", end));
+        }
         if let Some(prev) = prev_subj {
             slots.push(pair_slot(prev, word, true));
         }
@@ -120,11 +124,17 @@ pub fn word_slots_ignoring(
     let mut prev_body: Option<&str> = None;
     for (idx, word) in body
         .iter()
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .filter(|w| keep(w))
         .enumerate()
     {
         slots.push(slot(word, false));
+        if idx < 32
+            && let Some([start, end]) = word_affixes(word)
+        {
+            slots.push(meta_slot(b"pre:", start));
+            slots.push(meta_slot(b"suf:", end));
+        }
         if idx < MAX_BODY_PAIR_WORDS
             && let Some(prev) = prev_body
         {
@@ -155,6 +165,13 @@ pub fn extend_display_name_slots_ignoring(
         slots.sort_unstable();
         slots.dedup();
     }
+}
+
+/// Stable Latin character n-grams for longer terms. CJK bi- and trigrams
+/// already come from the tokenizer. Limit high frequency prose to the lead.
+pub fn word_affixes(word: &str) -> Option<[&str; 2]> {
+    ((8..=26).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| [&word[..4], &word[word.len() - 4..]])
 }
 
 /// The slot of a single word in the subject (`in_subject == true`) or body (`false`).
@@ -188,6 +205,29 @@ pub fn witness_pair_slot(slot_a: u32, slot_b: u32) -> u32 {
     };
     (WITNESS_START as u32)
         + (hash_slices(&[b"wp:", &lo.to_le_bytes(), &hi.to_le_bytes()]) % (WITNESS_SLOTS as u32))
+}
+
+/// A message contributes once per hashed pair slot, even when distinct pairs collide.
+pub const MAX_WITNESS_PAIRS: usize = TOP_WITNESSES * (TOP_WITNESSES - 1) / 2;
+
+pub fn witness_slots<'a>(top: &[u32], storage: &'a mut [u32; MAX_WITNESS_PAIRS]) -> &'a [u32] {
+    let mut n = 0;
+    for (i, &a) in top.iter().take(TOP_WITNESSES).enumerate() {
+        for &b in top.iter().take(TOP_WITNESSES).skip(i + 1) {
+            storage[n] = witness_pair_slot(a, b);
+            n += 1;
+        }
+    }
+    let slots = &mut storage[..n];
+    slots.sort_unstable();
+    let mut unique = 0;
+    for i in 0..n {
+        if unique == 0 || slots[i] != slots[unique - 1] {
+            slots[unique] = slots[i];
+            unique += 1;
+        }
+    }
+    &slots[..unique]
 }
 
 /// The slot of a structural message feature (`st:<name>`), retained for caller compatibility.
@@ -379,7 +419,7 @@ fn read_inter_scale(table: &[u8], at: usize) -> f32 {
     }
 }
 
-/// Evaluate `(general_log_odds, bulk_confuser_log_odds)` against an explicit `DMG4` byte slice.
+/// Evaluate `(general_log_odds, bulk_confuser_log_odds)` against an explicit `DMG5` byte slice.
 pub fn spam_scores_full_from_bytes(
     table: &[u8],
     slots: &[u32],
@@ -439,15 +479,13 @@ pub fn spam_scores_full_from_bytes(
     let mut w_gen = 0.0f32;
     let mut w_bulk = 0.0f32;
     if w_count >= 2 {
-        let w_pairs = w_count * (w_count - 1) / 2;
-        let w_factor = witness_length_factor(w_pairs);
-        for a in 0..w_count {
-            for b in (a + 1)..w_count {
-                let ws = witness_pair_slot(witnesses[a], witnesses[b]);
-                let packed = packed_slots[(ws as usize) & (SLOTS - 1)];
-                w_gen += cb_gen[usize::from(packed & 0x0F)];
-                w_bulk += cb_bulk[usize::from(packed >> 4)];
-            }
+        let mut storage = [0; MAX_WITNESS_PAIRS];
+        let pairs = witness_slots(&witnesses[..w_count], &mut storage);
+        let w_factor = witness_length_factor(pairs.len());
+        for &ws in pairs {
+            let packed = packed_slots[ws as usize];
+            w_gen += cb_gen[usize::from(packed & 0x0f)];
+            w_bulk += cb_bulk[usize::from(packed >> 4)];
         }
         w_gen *= inter_scale_gen * w_factor;
         w_bulk *= inter_scale_bulk * w_factor;
@@ -519,24 +557,63 @@ pub fn spam_log_odds(slots: &[u32]) -> f32 {
     spam_scores(slots).0
 }
 
-/// Require the newsletter check on multi-site digests even when their list headers are missing.
-pub(crate) fn reads_like_spam_full(
-    slots: &[u32],
-    body_unigram_seq: &[u32],
+/// Margins are in log-odds units. A commercial digest needs support from
+/// both heads. A combination of independent sender and content signals is
+/// stronger than spelling alone, especially for short messages.
+pub fn fold_margin(
+    general: f32,
+    bulk: f32,
     dense_mask: u32,
     bulk_mail: bool,
     direct: bool,
-    newly_registered_domain: bool,
-) -> bool {
-    let (general, bulk) = spam_scores_full(slots, body_unigram_seq, dense_mask);
-    if newly_registered_domain && general.min(bulk) >= NRD_FOLD_FROM {
-        return true;
-    }
-    if bulk_mail {
-        general >= FOLD_FROM && bulk >= BULK_FOLD_FROM
+    new_domain: bool,
+) -> f32 {
+    use crate::policy::*;
+    let identity = dense_mask
+        & (DENSE_ABUSE_GTLD
+            | DENSE_PROMO_GTLD
+            | DENSE_REPLY_TO_FREEMAIL_DIFF
+            | DENSE_GENERATED_SENDER
+            | DENSE_EDGE_HELO_OR_PTR)
+        != 0;
+    let content = dense_mask
+        & (DENSE_LINK_ABUSE_OR_PROMO_GTLD
+            | DENSE_SCAM_SOLICITATION
+            | DENSE_HIDDEN_HEAVY
+            | DENSE_CRYPTO_DEMAND
+            | DENSE_OFF_PLATFORM_CONTACT
+            | DENSE_TRACKING_B64_PHP)
+        != 0;
+    let mut margin = if bulk_mail {
+        (general - FOLD_FROM).min(bulk - BULK_FOLD_FROM)
+    } else if direct {
+        (general - FOLD_FROM).max((general - DIRECT_FOLD_FROM).min(bulk - DIRECT_BULK_FROM))
     } else {
-        general >= FOLD_FROM || (direct && general >= DIRECT_FOLD_FROM && bulk >= DIRECT_BULK_FROM)
+        general - FOLD_FROM
+    };
+    if identity
+        && content
+        && dense_mask
+            & (DENSE_ABUSE_GTLD
+                | DENSE_CRYPTO_DEMAND
+                | DENSE_SCAM_SOLICITATION
+                | DENSE_HIDDEN_HEAVY)
+            != 0
+    {
+        margin = margin.max(general.min(bulk) - DIRECT_BULK_FROM);
+    } else if !identity && !content {
+        // Without supporting evidence, demand stronger agreement on
+        // newsletters and plain, direct mail. Preserve the general cutoff.
+        if bulk_mail {
+            margin -= 0.8;
+        } else if direct {
+            margin = (general - FOLD_FROM).max(margin - 0.5);
+        }
     }
+    if new_domain {
+        margin = margin.max(general.min(bulk) - NRD_FOLD_FROM);
+    }
+    margin
 }
 
 /// True when an unknown self-consistent domain sends prose so strongly matching spam on both heads
@@ -548,4 +625,17 @@ pub(crate) fn reads_like_self_consistent_spam(
 ) -> bool {
     let (general, bulk) = spam_scores_full(slots, body_unigram_seq, dense_mask);
     general >= SELF_CONSISTENT_FOLD_FROM && bulk >= SELF_CONSISTENT_FOLD_FROM
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pairs_use_one_weight_per_hash_slot() {
+        let mut slots = [0; MAX_WITNESS_PAIRS];
+        let actual = witness_slots(&[7, 9, 7, 9], &mut slots);
+        assert_eq!(actual.len(), 3);
+        assert!(actual.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(witness_slots(&[], &mut slots).len(), 0);
+    }
 }

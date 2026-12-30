@@ -3,6 +3,7 @@
 //! so the two cannot disagree about what the owner sees.
 
 use crate::skeleton::is_invisible_char;
+use std::borrow::Cow;
 
 const ALLOWED_TAGS: &[&str] = &[
     "a",
@@ -155,21 +156,65 @@ struct Removed {
 /// The sanitized copy while it is written.
 #[derive(Default)]
 struct Page {
-    html: String,
+    html: Markup,
     facts: HtmlFacts,
     open_tags: Vec<&'static str>,
     link: Option<HtmlAnchor>,
+    separator: Option<char>,
+}
+
+/// Disabling markup never changes which tags are visited or how text is joined.
+#[derive(Default)]
+struct Markup(Option<String>);
+
+impl Markup {
+    fn push_str(&mut self, s: &str) {
+        if let Some(buf) = &mut self.0 {
+            buf.push_str(s);
+        }
+    }
+    fn push(&mut self, ch: char) {
+        if let Some(buf) = &mut self.0 {
+            buf.push(ch);
+        }
+    }
+    fn escaped(&mut self, s: &str) {
+        if let Some(buf) = &mut self.0 {
+            escape_into(buf, s);
+        }
+    }
 }
 
 impl Page {
     /// Write character data as it came.
     fn write_text(&mut self, raw: &str) {
         self.html.push_str(raw);
-        self.show(&decode_html_entities(raw));
+        if raw.contains('&') {
+            self.show(&decode_html_entities(raw));
+        } else {
+            self.show(raw);
+        }
     }
 
     fn show(&mut self, text: &str) {
-        self.facts.visible_text.push_str(text);
+        // Fold whitespace as fragments arrive. Adjacent inline fragments
+        // without whitespace must remain adjacent, even across tag boundaries.
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if ch == '\n' {
+                    self.separator = Some('\n');
+                } else {
+                    self.separator.get_or_insert(' ');
+                }
+            } else {
+                if let Some(sep) = self.separator.take()
+                    && !self.facts.visible_text.is_empty()
+                {
+                    self.facts.visible_text.push(sep);
+                }
+                self.facts.visible_text.push(ch);
+            }
+        }
         if let Some(link) = &mut self.link {
             link.label.push_str(text);
         }
@@ -258,7 +303,7 @@ impl HtmlFacts {
 // Mailers often put a second copy of the subject and a truncated preview before the
 // body. Recognize explicit hiding before discarding CSS. Never copy sender styles or
 // treat aria-hidden (common on visible layout tables) as a visibility instruction.
-fn is_hidden(attrs: &[(String, String)]) -> bool {
+fn is_hidden(attrs: &[Attribute<'_>]) -> bool {
     attrs.iter().any(|(name, value)| {
         if name != "style" {
             return name == "hidden";
@@ -277,8 +322,8 @@ fn is_hidden(attrs: &[(String, String)]) -> bool {
                 None => value,
             };
             match (
-                property.trim().to_ascii_lowercase().as_str(),
-                value.trim().to_ascii_lowercase().as_str(),
+                ascii_lower(property.trim()).as_ref(),
+                ascii_lower(value.trim()).as_ref(),
             ) {
                 ("display", "none") | ("visibility", "hidden") => return true,
                 ("color", "transparent") => transparent = true,
@@ -309,11 +354,33 @@ fn is_hidden(attrs: &[(String, String)]) -> bool {
 pub fn read_html(
     raw_html: &str,
     allow_remote_images: impl FnOnce() -> bool,
+    embedded: impl FnMut(&str) -> Option<String>,
+) -> MailHtml {
+    walk(raw_html, allow_remote_images, embedded, true, false)
+}
+
+/// Extract exactly the same facts as read_html with remote image descriptions enabled.
+pub fn extract_facts(raw_html: &str) -> HtmlFacts {
+    walk(raw_html, || true, |_| None, false, false).facts
+}
+
+/// Extract the visible copy without retaining markup or link labels.
+pub fn visible_text(raw_html: &str) -> String {
+    walk(raw_html, || false, |_| None, false, true)
+        .facts
+        .visible_text
+}
+
+fn walk(
+    raw_html: &str,
+    allow_remote_images: impl FnOnce() -> bool,
     mut embedded: impl FnMut(&str) -> Option<String>,
+    render: bool,
+    text_only: bool,
 ) -> MailHtml {
     let allow_remote_images = std::cell::LazyCell::new(allow_remote_images);
     let mut page = Page {
-        html: String::with_capacity(raw_html.len()),
+        html: Markup(render.then(|| String::with_capacity(raw_html.len()))),
         ..Page::default()
     };
     let mut blocked_remote_images = 0usize;
@@ -362,7 +429,7 @@ pub fn read_html(
             }
             match &mut removed {
                 None => page.write_text(&raw_html[start..i]),
-                Some(passage) if passage.hidden => {
+                Some(passage) if passage.hidden && !text_only => {
                     page.facts.note_hidden_text(&raw_html[start..i], passage);
                 }
                 Some(_) => {}
@@ -423,7 +490,7 @@ pub fn read_html(
             tag_inner.trim_end_matches('/').trim()
         };
         let mut parts = body_part.splitn(2, |c: char| c.is_ascii_whitespace() || c == '/');
-        let tag_name = parts.next().unwrap_or("").to_ascii_lowercase();
+        let tag_name = ascii_lower(parts.next().unwrap_or(""));
         let attr_str = parts.next().unwrap_or("");
 
         // In SVG/MathML foreign content, XML self-closing syntax applies to every element,
@@ -432,7 +499,7 @@ pub fn read_html(
             .as_ref()
             .is_some_and(|passage| matches!(passage.tag, "svg" | "math"));
         let foreign_self_closed =
-            tag_inner.ends_with('/') && (in_foreign || matches!(tag_name.as_str(), "svg" | "math"));
+            tag_inner.ends_with('/') && (in_foreign || matches!(tag_name.as_ref(), "svg" | "math"));
 
         if !is_closing
             && !foreign_self_closed
@@ -441,7 +508,7 @@ pub fn read_html(
             raw_text = Some(tag);
             continue;
         }
-        if !is_closing {
+        if !is_closing && !text_only {
             page.facts.note_active_tag(&tag_name, attr_str);
         }
         // A nested container can close before the outer hidden subtree ends.
@@ -451,8 +518,8 @@ pub fn read_html(
             let implied_end = match passage.tag {
                 "head" => !is_closing && tag_name == "body",
                 "p" => {
-                    ALLOWED_TAGS.contains(&tag_name.as_str())
-                        && !PHRASING_TAGS.contains(&tag_name.as_str())
+                    ALLOWED_TAGS.contains(&tag_name.as_ref())
+                        && !PHRASING_TAGS.contains(&tag_name.as_ref())
                         && (!is_closing
                             || (tag_name != "p"
                                 && page.open_tags.iter().any(|&open| open == tag_name)))
@@ -527,7 +594,7 @@ pub fn read_html(
                 blocked_remote_images += 1;
                 page.html
                     .push_str("<span class=\"mailmodel-blocked-img\" data-blocked-src=\"1\">");
-                page.html.push_str(&escape_html(alt));
+                page.html.escaped(alt);
                 page.html.push_str("</span>");
                 page.show_image(alt);
                 continue;
@@ -536,13 +603,17 @@ pub fn read_html(
                 match embedded(&src[4..]) {
                     Some(url) => url,
                     None => {
-                        page.html.push_str(&escape_html(alt));
+                        page.html.escaped(alt);
                         page.show_image(alt);
                         continue;
                     }
                 }
             } else if is_remote {
-                escape_html(src)
+                if render {
+                    escape_html(src)
+                } else {
+                    String::new()
+                }
             } else {
                 // Drop data:, javascript:, file:, etc.
                 continue;
@@ -553,7 +624,7 @@ pub fn read_html(
             page.html.push('"');
             if !alt.is_empty() {
                 page.html.push_str(" alt=\"");
-                page.html.push_str(&escape_html(alt));
+                page.html.escaped(alt);
                 page.html.push('"');
             }
             page.html
@@ -577,9 +648,9 @@ pub fn read_html(
             page.end_link();
             page.html.push_str("<a");
             let href = attr("href");
-            if is_safe_link_url(href) {
+            if !text_only && is_safe_link_url(href) {
                 page.html.push_str(" href=\"");
-                page.html.push_str(&escape_html(href));
+                page.html.escaped(href);
                 page.html
                     .push_str("\" rel=\"noopener noreferrer\" target=\"_blank\"");
                 page.link = Some(HtmlAnchor {
@@ -593,6 +664,12 @@ pub fn read_html(
         }
 
         // Layout tables are spacing wrappers, even when they have many rows/columns.
+        if !render {
+            if !is_void {
+                page.open_tags.push(allowed_tag);
+            }
+            continue;
+        }
         page.html.push('<');
         page.html.push_str(allowed_tag);
         let role = attr("role");
@@ -602,7 +679,7 @@ pub fn read_html(
             page.html.push_str(" role=\"presentation\"");
         }
         for (name, value) in &attrs {
-            let value = match name.as_str() {
+            let value = match name.as_ref() {
                 "colspan" | "rowspan" => match value.parse::<u16>() {
                     Ok(span) if (1..=MAX_TABLE_SPAN).contains(&span) => span.to_string(),
                     _ => continue,
@@ -627,9 +704,8 @@ pub fn read_html(
     }
 
     page.close(0);
-    page.facts.visible_text = collapse_lines(&page.facts.visible_text);
     MailHtml {
-        html: page.html,
+        html: page.html.0.unwrap_or_default(),
         blocked_remote_images,
         facts: page.facts,
     }
@@ -656,8 +732,18 @@ fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
         .map(|at| start + at)
 }
 
+type Attribute<'a> = (Cow<'a, str>, Cow<'a, str>);
+
+fn ascii_lower(input: &str) -> Cow<'_, str> {
+    if input.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(input.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
 /// The attributes of a tag, names in lowercase and values decoded.
-fn parse_attrs(input: &str) -> Vec<(String, String)> {
+fn parse_attrs(input: &str) -> Vec<Attribute<'_>> {
     let bytes = input.as_bytes();
     let until = |from: usize, stop: fn(u8) -> bool| {
         bytes[from..]
@@ -674,7 +760,7 @@ fn parse_attrs(input: &str) -> Vec<(String, String)> {
             i += 1;
             continue;
         }
-        let name = input[i..name_end].to_ascii_lowercase();
+        let name = ascii_lower(&input[i..name_end]);
         i = until(name_end, |b| !b.is_ascii_whitespace());
         let mut value = "";
         if bytes.get(i) == Some(&b'=') {
@@ -688,7 +774,12 @@ fn parse_attrs(input: &str) -> Vec<(String, String)> {
             // Step over the closing quote or the space.
             i = end + 1;
         }
-        out.push((name, decode_html_entities(value)));
+        let decoded = if value.contains('&') {
+            Cow::Owned(decode_html_entities(value))
+        } else {
+            Cow::Borrowed(value)
+        };
+        out.push((name, decoded));
     }
     out
 }
@@ -709,11 +800,27 @@ fn refresh_url(content: &str) -> Option<String> {
 
 /// Escape text for use between tags or in a quoted attribute.
 pub fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    let mut buf = String::with_capacity(text.len());
+    escape_into(&mut buf, text);
+    buf
+}
+
+fn escape_into(buf: &mut String, text: &str) {
+    let mut start = 0;
+    for (idx, byte) in text.bytes().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        buf.push_str(&text[start..idx]);
+        buf.push_str(entity);
+        start = idx + 1;
+    }
+    buf.push_str(&text[start..]);
 }
 
 /// Names of the characters in [`LATIN1`], in its order.
@@ -841,13 +948,14 @@ fn starts_ignore_case(s: &str, prefix: &str) -> bool {
 }
 
 fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn collapse_lines(s: &str) -> String {
-    let lines = s.lines().map(collapse_whitespace);
-    let lines: Vec<String> = lines.filter(|line| !line.is_empty()).collect();
-    lines.join("\n")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 #[cfg(test)]

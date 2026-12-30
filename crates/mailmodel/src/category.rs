@@ -1,6 +1,6 @@
 //! Six-way Gmail-style inbox categorization (`Primary`, `Purchases`, `Social`, `Updates`,
 //! `Forums`, `Promotions`), combining RFC 2369/2919/3834 protocol invariants and multilingual
-//! structural grammars with the compact `MMC1` (`49,272`-byte, `16,384`-slot 6-class 4-bit)
+//! structural grammars with the compact `MMC2` (`49,272`-byte, `16,384`-slot 6-class 4-bit)
 //! residual statistical table (`category_words.bin`).
 
 use crate::html::HtmlFacts;
@@ -13,7 +13,7 @@ use crate::types::{
 };
 
 /// 4-byte format tag at the start of `category_words.bin`.
-pub const CAT_TABLE_MAGIC: [u8; 4] = *b"MMC1";
+pub const CAT_TABLE_MAGIC: [u8; 4] = *b"MMC2";
 
 /// Number of inbox categories (`Primary`, `Purchases`, `Social`, `Updates`, `Forums`, `Promotions`).
 pub const CAT_COUNT: usize = 6;
@@ -39,7 +39,7 @@ pub const CAT_TABLE_HEADER: usize = 8 + CAT_COUNT * 4 + CAT_COUNT * 4 + CAT_CODE
 /// Total byte size of `category_words.bin` (`120 + 16,384 * 3 = 49,272` bytes, ~48.1 KiB).
 pub const CAT_TABLE_BYTES: usize = CAT_TABLE_HEADER + CAT_SLOTS * 3;
 
-/// Embedded `MMC1` 6-class 4-bit quantized residual word/bigram table.
+/// Embedded `MMC2` 6-class 4-bit quantized residual word/bigram table.
 static CAT_TABLE: &[u8; CAT_TABLE_BYTES] = include_bytes!("category_words.bin");
 
 /// Strictly sorted social network and creator community registrable domains.
@@ -115,6 +115,8 @@ const FORUM_DOMAINS: &[&str] = &[
     "postgresql.org",
 ];
 
+pub(crate) const CATEGORY_BODY_BYTES: usize = 6_144;
+
 /// Extract sorted, deduplicated category feature slots (`[0..CAT_SLOTS)`) from subject, visible body,
 /// and sender local-part role token.
 pub fn category_word_slots(
@@ -123,8 +125,17 @@ pub fn category_word_slots(
     sender_local: &str,
     ignore: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<u16> {
-    let body_prefix = truncate_utf8(visible_body, 6_144);
+    let body_prefix = truncate_utf8(visible_body, CATEGORY_BODY_BYTES);
     let (raw_subj, raw_body) = tokenize_for_prior(subject, body_prefix);
+    slots_from_words(&raw_subj, &raw_body, sender_local, ignore)
+}
+
+pub(crate) fn slots_from_words(
+    raw_subj: &[impl AsRef<str>],
+    raw_body: &[impl AsRef<str>],
+    sender_local: &str,
+    ignore: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<u16> {
     let keep = |w: &str| says_something(w) && !ignore.is_some_and(|skip| skip(w));
 
     let mut slots = Vec::with_capacity(raw_subj.len() * 2 + raw_body.len().min(192) * 2 + 4);
@@ -138,7 +149,7 @@ pub fn category_word_slots(
     }
 
     let mut prev_s: Option<&str> = None;
-    for w in raw_subj.iter().map(String::as_str).filter(|w| keep(w)) {
+    for w in raw_subj.iter().map(AsRef::as_ref).filter(|w| keep(w)) {
         slots.push(cat_unigram_slot(b"s:", w));
         if let Some(p) = prev_s {
             slots.push(cat_bigram_slot(b"sp:", p, w));
@@ -149,7 +160,7 @@ pub fn category_word_slots(
     let mut prev_b: Option<&str> = None;
     for (idx, w) in raw_body
         .iter()
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .filter(|w| keep(w))
         .take(256)
         .enumerate()
@@ -201,7 +212,7 @@ fn read_f32(table: &[u8], at: usize) -> f32 {
     f32::from_le_bytes([table[at], table[at + 1], table[at + 2], table[at + 3]])
 }
 
-/// Evaluate residual 6-class statistical logits from an explicit `MMC1` byte slice.
+/// Evaluate residual 6-class statistical logits from an explicit `MMC2` byte slice.
 pub fn category_table_logits_from_bytes(table: &[u8], slots: &[u16]) -> [f32; CAT_COUNT] {
     if table.len() != CAT_TABLE_BYTES || table[..4] != CAT_TABLE_MAGIC {
         return [0.0; CAT_COUNT];
@@ -312,33 +323,57 @@ pub fn protocol_and_grammar_logits(
     let subj_lower = msg.subject.to_lowercase();
     let body_sample = truncate_utf8(visible_body, 4_096).to_lowercase();
 
-    let sec_otp_subj = has_security_otp_grammar(&subj_lower, "");
-    let sec_otp = sec_otp_subj || (!eff_unsub && has_security_otp_grammar("", &body_sample));
-    let order_ship_subj = has_order_shipping_grammar(&subj_lower, "");
-    let order_ship =
-        order_ship_subj || (!eff_unsub && has_order_shipping_grammar("", &body_sample));
-    let social_act = has_social_activity_grammar(&subj_lower, &body_sample);
-    let promo_deal = has_promo_discount_grammar(&subj_lower, &body_sample);
-    let newsletter_ed = has_editorial_newsletter_grammar(&subj_lower, &body_sample);
-    let update_alert = has_service_or_billing_update_grammar(&subj_lower, &body_sample);
-    let auto_template = has_automated_template_markers(&subj_lower, &body_sample)
+    let subject_hits = GRAMMAR.scan(&subj_lower, false);
+    let body_hits = GRAMMAR.scan(&body_sample, false);
+    let has = |idx: usize| subject_hits[idx] != 0 || body_hits[idx] != 0;
+    let sec_otp_subj = subject_hits[0] != 0;
+    let sec_otp = sec_otp_subj || (!eff_unsub && body_hits[0] != 0);
+    let order_ship_subj = subject_hits[1] != 0;
+    let order_ship = order_ship_subj || (!eff_unsub && body_hits[1] != 0);
+    let social_act = subject_hits[2] != 0 || (body_hits[2] != 0 && !is_devops_domain);
+    let promo_subject = subject_hits[3] != 0;
+    let promo_deal = promo_subject || (body_hits[3] != 0 && !order_ship_subj && !sec_otp_subj);
+    let newsletter_ed = has(4);
+    let update_alert = subject_hits[5] != 0 || (body_hits[5] != 0 && !promo_subject);
+    // A footer or generic list precedence is weak evidence. Look for a
+    // discussion, a personal reply or an automated service notification.
+    let bracket_tag = has_subject_list_tag(msg.subject);
+    let discussion = has_forum_url
+        || is_forum_domain
+        || (eff_list_id && (bracket_tag || msg.has_thread_headers || !eff_unsub));
+    let receipt = order_ship_subj && !sec_otp_subj && !promo_subject;
+    let human_reply = msg.has_thread_headers
+        && !any_list
+        && !is_noreply_or_bot
+        && !is_devops_domain
+        && !is_sec_or_bill_local
+        && !sec_otp_subj
+        && !receipt
+        && !is_order_local
+        && !is_social_domain
+        && !discussion;
+    let social_notice = !sec_otp
+        && !receipt
+        && (has_social_url || social_act || (is_social_domain && (any_list || is_noreply_or_bot)));
+    let service = sec_otp || update_alert || is_sec_or_bill_local || is_devops_domain;
+    let digest = subject_hits[4] != 0 || (newsletter_ed && (is_promo_local || eff_unsub));
+    let auto_template = has(6)
         || (!is_known_correspondent
             && !freemail
             && html.is_some_and(|h| {
                 h.images >= 4 && links.total_links >= 8 && !msg.has_thread_headers
             }));
-    let bracket_tag = has_subject_list_tag(msg.subject);
 
     // 1. Forums (`论坛`): RFC 2369 `List-Post: <mailto:...>` discussion lists & Discourse forums,
     // excluding automated DevOps / issue-tracker `notifications@` / `noreply@` bots (which belong in Updates).
     if is_devops_domain && (is_noreply_or_bot || eff_list_id || auto_template) {
         z[UPDATES] += 4.8;
         z[FORUMS] -= 3.5;
-    } else if eff_list_post && !is_noreply_or_bot {
+    } else if eff_list_post && discussion && !is_noreply_or_bot {
         z[FORUMS] += 6.4;
         z[PROMOTIONS] -= 2.0;
         z[UPDATES] -= 1.2;
-    } else if eff_list_id && !eff_list_post && is_noreply_or_bot {
+    } else if eff_list_id && is_noreply_or_bot {
         // One-way automated `noreply@` notifications carrying `List-Id` without `List-Post: mailto:`
         // (e.g. automated Discourse / platform notifications) belong in `Updates` (`动态`).
         z[UPDATES] += 3.0;
@@ -347,7 +382,7 @@ pub fn protocol_and_grammar_logits(
     } else if (is_forum_domain || (has_forum_url && (any_list || bracket_tag))) && !sec_otp {
         z[FORUMS] += 5.2;
         z[PROMOTIONS] -= 1.6;
-    } else if eff_list_id && !eff_list_post {
+    } else if eff_list_id {
         // `List-Id` without `List-Post: mailto:` is a one-way notification/marketing stream, not a forum.
         z[UPDATES] += 2.2;
         z[PROMOTIONS] += 0.8;
@@ -379,19 +414,22 @@ pub fn protocol_and_grammar_logits(
     }
 
     // 3. Purchases (`购物`): 1:1 order confirmations, shipping/parcel tracking, and store purchase receipts.
-    if order_ship && !sec_otp {
+    if receipt {
+        z[PURCHASES] += 9.0;
+        z[PROMOTIONS] -= 2.0;
+    } else if order_ship && !sec_otp {
         if !eff_unsub && !promo_deal {
             z[PURCHASES] += 7.6;
         } else if order_ship_subj && !promo_deal {
             z[PURCHASES] += 3.6;
         }
     }
-    if is_order_local && !promo_deal && !sec_otp {
+    if is_order_local && !promo_deal && !sec_otp && (!service || order_ship) {
         z[PURCHASES] += if !eff_unsub { 4.0 } else { 1.4 };
     }
 
     // 4. Shared Automated Bulk baseline (`List-Unsubscribe` without `List-Post: mailto:`).
-    if eff_unsub && !eff_list_post && !msg.has_thread_headers {
+    if eff_unsub && !discussion && !msg.has_thread_headers && !receipt {
         z[UPDATES] += 2.3;
         z[PROMOTIONS] += 1.2;
         z[PRIMARY] -= 3.4;
@@ -408,12 +446,12 @@ pub fn protocol_and_grammar_logits(
         z[UPDATES] -= 1.0;
         z[PRIMARY] -= 2.2;
     }
-    if newsletter_ed && (any_list || is_promo_local || is_noreply_or_bot || auto_template) {
+    if digest && !service && (any_list || is_promo_local || is_noreply_or_bot || auto_template) {
         z[PROMOTIONS] += 3.2;
         z[UPDATES] -= 0.6;
         z[PRIMARY] -= 2.0;
     }
-    if is_promo_local && !sec_otp && !order_ship && !update_alert {
+    if is_promo_local && !service && !order_ship && (digest || promo_deal || any_list) {
         z[PROMOTIONS] += 3.2;
         z[UPDATES] -= 0.6;
         z[PRIMARY] -= 2.2;
@@ -430,6 +468,46 @@ pub fn protocol_and_grammar_logits(
         z[PROMOTIONS] += 1.8;
     }
 
+    // Distinguish an editorial or service notification from a commercial offer.
+    if any_list && !promo_deal && !digest && !is_promo_local && !discussion && !receipt {
+        z[UPDATES] += 1.5;
+        z[PROMOTIONS] -= 0.8;
+    }
+    if promo_subject && !sec_otp_subj && !receipt {
+        z[PROMOTIONS] += 2.2;
+    }
+    if !any_list
+        && !is_noreply_or_bot
+        && !service
+        && !order_ship
+        && !promo_deal
+        && (msg.has_thread_headers || is_known_correspondent || freemail)
+    {
+        z[PRIMARY] += 2.0;
+    }
+
+    if eff_unsub
+        && !receipt
+        && !service
+        && !discussion
+        && !social_notice
+        && (is_promo_local
+            || newsletter_ed
+            || (links.total_links >= 8 && !msg.has_thread_headers && !is_noreply_or_bot))
+    {
+        z[PROMOTIONS] += 2.4;
+    }
+    if !any_list
+        && !is_noreply_or_bot
+        && !service
+        && !order_ship
+        && !promo_deal
+        && !sender.display_name.is_empty()
+        && (msg.has_thread_headers || links.total_links < 2)
+        && html.is_none_or(|h| h.images <= 2)
+    {
+        z[PRIMARY] += 1.8;
+    }
     // 6. Updates (`动态`): OTP/security alerts, bank/crypto/billing notices, cloud/CI/DevOps & travel updates.
     if sec_otp {
         z[UPDATES] += 5.8;
@@ -493,7 +571,86 @@ pub fn protocol_and_grammar_logits(
         z[PRIMARY] += 3.6;
     }
 
+    // Keep residual collisions or an unrelated offer in the footer from
+    // overwhelming high precision subject and conversation signals.
+    if social_notice && !is_devops_domain {
+        z[SOCIAL] += 2.5;
+        z[PROMOTIONS] -= 2.5;
+    } else if !order_ship && !is_order_local {
+        z[PURCHASES] -= 2.0;
+    }
+    if human_reply {
+        z[PRIMARY] += 3.0;
+        z[UPDATES] -= 1.0;
+    }
+    if !any_list
+        && !freemail
+        && !msg.has_thread_headers
+        && !is_known_correspondent
+        && (links.total_links > 3 || has(6))
+        && !receipt
+        && !order_ship
+        && !promo_subject
+    {
+        z[UPDATES] += 1.8;
+    }
+    if !is_social_domain && !social_notice {
+        z[SOCIAL] -= 2.0;
+    }
+    if is_sec_or_bill_local && !receipt {
+        z[PURCHASES] -= 2.0;
+    }
+    if !order_ship_subj && !is_order_local && (service || body_hits[1] == 0) {
+        z[PURCHASES] -= 2.0;
+    }
+    if order_ship && (is_order_local || receipt) && !sec_otp {
+        z[PURCHASES] += 2.0;
+    }
+    if !any_list
+        && !is_noreply_or_bot
+        && !auto_template
+        && !order_ship
+        && !sec_otp
+        && (msg.has_thread_headers || is_known_correspondent)
+        && !discussion
+    {
+        z[PRIMARY] += 3.0;
+    }
+    if eff_unsub
+        && !promo_subject
+        && !digest
+        && !is_promo_local
+        && (service || is_noreply_or_bot)
+        && !discussion
+    {
+        z[UPDATES] += 2.2;
+    }
     z
+}
+
+/// Category-only path. Reuse exactly the same URL, text and classification
+/// features as full evaluation, skipping both risk tracks and the sketch.
+pub fn classify(msg: &GuardMessage<'_>, oracle: &dyn CorrespondentOracle) -> CategoryAssessment {
+    if msg.auth.source == MessageSource::LegacyArchive {
+        return CategoryAssessment::default();
+    }
+    let sender = crate::links::parse_sender(msg.from);
+    let html = msg.raw_html.map(crate::html::extract_facts);
+    let visible = crate::policy::visible_body(html.as_ref(), msg.text);
+    let mut text = TextFacts {
+        text_urls: crate::text::extract_urls(msg.subject),
+        ..Default::default()
+    };
+    text.text_urls.extend(crate::text::extract_urls(&visible));
+    // The highest link-count threshold in protocol_and_grammar_logits is ten.
+    let total_links = crate::rules::distinct_links(html.as_ref(), &text)
+        .take(10)
+        .count();
+    let links = LinkSummary {
+        total_links,
+        ..Default::default()
+    };
+    evaluate_category(msg, &sender, html.as_ref(), &links, &text, &visible, oracle)
 }
 
 /// Evaluate the 6-way Gmail-style inbox category and calibrated confidence (`0..=10_000` bps).
@@ -506,12 +663,26 @@ pub fn evaluate_category(
     visible_body: &str,
     oracle: &dyn CorrespondentOracle,
 ) -> CategoryAssessment {
+    let slots = category_word_slots(msg.subject, visible_body, &sender.local, None);
+    let base = base_scores(msg, sender, html, links, text, visible_body, oracle);
+    combine(msg, base, &slots)
+}
+
+pub(crate) fn base_scores(
+    msg: &GuardMessage<'_>,
+    sender: &ParsedSender,
+    html: Option<&HtmlFacts>,
+    links: &LinkSummary,
+    text: &TextFacts,
+    visible_body: &str,
+    oracle: &dyn CorrespondentOracle,
+) -> [f32; CAT_COUNT] {
     let is_known_correspondent = !sender.address.is_empty()
         && msg.auth.proves_author()
         && (oracle.is_trusted_contact(&sender.address)
             || oracle.is_previous_correspondent(&sender.address));
 
-    let mut logits = protocol_and_grammar_logits(
+    protocol_and_grammar_logits(
         msg,
         sender,
         html,
@@ -519,21 +690,37 @@ pub fn evaluate_category(
         text,
         visible_body,
         is_known_correspondent,
-    );
+    )
+}
 
+pub(crate) fn combine(
+    msg: &GuardMessage<'_>,
+    mut logits: [f32; CAT_COUNT],
+    slots: &[u16],
+) -> CategoryAssessment {
     if msg.body_present || !msg.subject.is_empty() {
-        let slots = category_word_slots(msg.subject, visible_body, &sender.local, None);
-        let residual = category_table_logits(&slots);
+        let residual = category_table_logits(slots);
         for (dst, &r) in logits.iter_mut().zip(&residual) {
             *dst += r;
         }
     }
 
-    logits_to_assessment(&logits)
+    let flags = u32::from_le_bytes(CAT_TABLE[4..8].try_into().unwrap());
+    calibrated_assessment(&logits, flags)
+}
+
+/// Five bits per predicted class in the MMC2 flags word. Code zero
+/// leaves confidence unchanged, including for small training sets.
+pub fn temperature(code: u32) -> f32 {
+    1.0 + (code & 31) as f32 / 8.0
 }
 
 /// Convert 6 class logits into `(best_category, softmax_confidence_bps)`.
 pub fn logits_to_assessment(logits: &[f32; CAT_COUNT]) -> CategoryAssessment {
+    calibrated_assessment(logits, 0)
+}
+
+fn calibrated_assessment(logits: &[f32; CAT_COUNT], flags: u32) -> CategoryAssessment {
     let mut best_idx = 0usize;
     let mut max_z = logits[0];
     for (i, &z) in logits.iter().enumerate().skip(1) {
@@ -542,9 +729,10 @@ pub fn logits_to_assessment(logits: &[f32; CAT_COUNT]) -> CategoryAssessment {
             best_idx = i;
         }
     }
+    let t = temperature(flags >> (1 + 5 * best_idx));
     let mut sum_exp = 0.0f32;
     for &z in logits {
-        sum_exp += (z - max_z).exp();
+        sum_exp += ((z - max_z) / t).exp();
     }
     let prob = if sum_exp > 0.0 { 1.0 / sum_exp } else { 1.0 };
     let confidence_bps = (prob * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
@@ -709,7 +897,7 @@ fn inspect_category_url_shapes(
     let urls = html
         .iter()
         .flat_map(|h| h.anchors.iter().map(|a| a.href.as_str()))
-        .chain(text.text_urls.iter().map(String::as_str))
+        .chain(text.text_urls.iter().map(AsRef::as_ref))
         .take(32);
 
     for u in urls {
@@ -771,14 +959,9 @@ fn has_subject_list_tag(subject: &str) -> bool {
     false
 }
 
-fn contains_any(subj: &str, body: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| subj.contains(n) || body.contains(n))
-}
-
-fn has_security_otp_grammar(subj: &str, body: &str) -> bool {
-    contains_any(
-        subj,
-        body,
+static GRAMMAR: std::sync::LazyLock<crate::text::PhraseIndex<7>> = std::sync::LazyLock::new(|| {
+    crate::text::PhraseIndex::new([
+        // security_otp_grammar
         &[
             "verification code",
             "security code",
@@ -814,14 +997,50 @@ fn has_security_otp_grammar(subj: &str, body: &str) -> bool {
             "code de vérification",
             "código de verificación",
         ],
-    )
-}
-
-fn has_order_shipping_grammar(subj: &str, body: &str) -> bool {
-    contains_any(
-        subj,
-        body,
+        // order_shipping_grammar
         &[
+            "payment receipt",
+            "purchase receipt",
+            "shipment confirmation",
+            "order has been",
+            "order received",
+            "order placed",
+            "refund for your order",
+            "purchase successful",
+            "purchase of ",
+            "parcel is on",
+            "shipping confirmation",
+            "支付凭证",
+            "购物凭证",
+            "订单支付",
+            "物流更新",
+            "货物已",
+            "ご注文",
+            "注文番号",
+            "commande n°",
+            "pedido enviado",
+            "your order is",
+            "payment confirmation",
+            "delivery update",
+            "package has been",
+            "purchase details",
+            "电子收据",
+            "交易成功",
+            "your payment to ",
+            "order #",
+            "parcel delivered",
+            "invoice for your order",
+            "receipt for your payment",
+            "your purchase",
+            "payment to ",
+            "支付成功通知",
+            "付款成功",
+            "付款收据",
+            "消费凭证",
+            "支付收据",
+            "您的购买",
+            "交易凭证",
+            "行程订单",
             "order confirmation",
             "your order #",
             "order number",
@@ -869,13 +1088,7 @@ fn has_order_shipping_grammar(subj: &str, body: &str) -> bool {
             "votre commande",
             "confirmación de pedido",
         ],
-    )
-}
-
-fn has_social_activity_grammar(subj: &str, body: &str) -> bool {
-    contains_any(
-        subj,
-        body,
+        // social_activity_grammar
         &[
             "followed you",
             "started following",
@@ -915,26 +1128,28 @@ fn has_social_activity_grammar(subj: &str, body: &str) -> bool {
             "seguindo você",
             "подписался на вас",
         ],
-    )
-}
-
-fn has_promo_discount_grammar(subj: &str, body: &str) -> bool {
-    contains_any(
-        subj,
-        body,
+        // promo_discount_grammar
         &[
             "% off",
             "save $",
             "discount code",
             "promo code",
             "coupon code",
+            "save up to",
+            "get up to",
+            "sale ends",
+            "off your first",
+            "off your next",
+            "discount on",
+            "优惠活动",
+            "专属优惠",
+            "限时折扣",
+            "折起",
             "flash sale",
             "limited time offer",
             "limited-time offer",
-            "special offer",
             "black friday",
             "cyber monday",
-            "free trial",
             "shop now",
             "claim offer",
             "exclusive deal",
@@ -967,13 +1182,7 @@ fn has_promo_discount_grammar(subj: &str, body: &str) -> bool {
             "gutschein",
             "sonderangebot",
         ],
-    )
-}
-
-fn has_editorial_newsletter_grammar(subj: &str, body: &str) -> bool {
-    contains_any(
-        subj,
-        body,
+        // editorial_newsletter_grammar
         &[
             "weekly digest",
             "monthly digest",
@@ -1001,14 +1210,27 @@ fn has_editorial_newsletter_grammar(subj: &str, body: &str) -> bool {
             "直播报名",
             "立即报名",
         ],
-    )
-}
-
-fn has_service_or_billing_update_grammar(subj: &str, body: &str) -> bool {
-    contains_any(
-        subj,
-        body,
+        // service_or_billing_update_grammar
         &[
+            "password changed",
+            "security notification",
+            "security notice",
+            "new device",
+            "service notice",
+            "account activity",
+            "subscription confirmation",
+            "action required",
+            "login successful",
+            "已登录",
+            "安全通知",
+            "账号变更",
+            "服务通知",
+            "业务提醒",
+            "subscription updated",
+            "your account has",
+            "statement for",
+            "自动扣款",
+            "服务变更",
             "monthly statement",
             "account statement",
             "statement is ready",
@@ -1064,13 +1286,7 @@ fn has_service_or_billing_update_grammar(subj: &str, body: &str) -> bool {
             "出票成功",
             "酒店预订",
         ],
-    )
-}
-
-fn has_automated_template_markers(subj: &str, body: &str) -> bool {
-    contains_any(
-        subj,
-        body,
+        // automated_template_markers
         &[
             "do not reply",
             "don't reply to this",
@@ -1097,8 +1313,8 @@ fn has_automated_template_markers(subj: &str, body: &str) -> bool {
             "尊敬的用户",
             "亲爱的用户",
         ],
-    )
-}
+    ])
+});
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -1114,6 +1330,16 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_scales_confidence_without_changing_the_winner() {
+        let scores = [1.0, 0.5, 2.0, 9.0, 0.0, 1.5];
+        let initial = logits_to_assessment(&scores);
+        let adjusted = calibrated_assessment(&scores, 1 | (16 << (1 + 3 * 5)));
+        assert_eq!(initial.category, adjusted.category);
+        assert!(adjusted.confidence_bps < initial.confidence_bps);
+        assert_eq!(calibrated_assessment(&scores, 1 | (16 << 1)), initial);
+    }
 
     #[test]
     fn category_domain_tables_are_strictly_sorted() {

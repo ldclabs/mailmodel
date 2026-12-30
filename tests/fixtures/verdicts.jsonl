@@ -65,7 +65,7 @@
 {"file":"mailbox-full.eml","label":"phish","level":"high","score":45,"flagged":true,"reasons":[{"code":"poses_as_mail_provider"},{"code":"spam_wording"}]}
 {"file":"own-address-in-name.eml","label":"phish","level":"high","score":70,"flagged":false,"reasons":[{"code":"poses_as_mail_provider"},{"code":"address_in_display_name"}]}
 {"file":"parcel-fee.eml","label":"phish","level":"high","score":50,"flagged":false,"reasons":[{"code":"brand_impersonation"}]}
-{"file":"password-expires-own-domain-in-name.eml","label":"phish","level":"high","score":45,"flagged":true,"reasons":[{"code":"poses_as_mail_provider"},{"code":"spam_wording"}]}
+{"file":"password-expires-own-domain-in-name.eml","label":"phish","level":"high","score":45,"flagged":false,"reasons":[{"code":"poses_as_mail_provider"}]}
 {"file":"password-form.eml","label":"phish","level":"high","score":60,"flagged":false,"reasons":[{"code":"html_password_form"}]}
 {"file":"percent-encoded-host.eml","label":"phish","level":"high","score":55,"flagged":false,"reasons":[{"code":"link_text_mismatch","params":["paypal.com","quick-panel.example"]}]}
 {"file":"qr-code-only.eml","label":"phish","level":"high","score":45,"flagged":false,"reasons":[{"code":"html_password_form"}]}

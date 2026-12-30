@@ -1,0 +1,74 @@
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: Service maintenance
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+Scheduled maintenance will take place next week. No action is required.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: Email confirmed
+Content-Type: text/plain; charset=utf-8
+
+Your email address was verified. Your account is ready to use.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: Payment method updated
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+The payment method for your subscription has changed.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: Your report is available
+Content-Type: text/plain; charset=utf-8
+
+Your monthly account activity report is ready to view.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: Terms updated
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+We have updated our terms of service. You can review the changes in your account.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: Reminder about your appointment
+Content-Type: text/plain; charset=utf-8
+
+Your appointment is tomorrow. You can reschedule in your account.
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: 服务变更通知
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+我们更新了服务条款，请查看本次更新说明。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: noreply@example.org
+Subject: 登录提醒
+Content-Type: text/plain; charset=utf-8
+
+您的账户刚刚在新的设备上登录。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: mail@example.org
+Subject: 账单已生成
+Content-Type: text/plain; charset=utf-8
+List-Unsubscribe: <mailto:unsubscribe@example.org>
+
+请查收本月的账单和账户余额变动明细。
+
+From sender@example.org Mon Jan  1 12:00:00 2024
+From: notifications@example.org
+Subject: 续费成功
+Content-Type: text/plain; charset=utf-8
+
+您的订阅已续费，可在账户中查看下次扣费日期。
